@@ -215,6 +215,9 @@ fn main() {
     let mut apps = AppRegistry::load();
     let mut ipc = WayfireIpc::new();
     let mut renderer = RenderContext::new(wayland.raw_display_handle());
+    // Once wgpu has chosen the iGPU adapter, clear global VK env overrides so games launch cleanly on NVIDIA
+    env::remove_var("VK_ICD_FILENAMES");
+    env::remove_var("VK_DRIVER_FILES");
     let (mut tray_client, tray_rx) = TrayClient::start();
 
     let mut menubar = MenuBar::new();

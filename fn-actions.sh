@@ -54,4 +54,9 @@ case "$1" in
         BRIGHT=$(asusctl leds get 2>/dev/null | awk '{print $NF}')
         notify-send -a "ASUS TUF" -h string:x-canonical-private-synchronous:kbd "Подсветка клавиатуры" "$BRIGHT" 2>/dev/null || true
         ;;
+    kbd-set)
+        # $2 = off | low | med | high
+        asusctl leds set "${2:-med}" 2>/dev/null || true
+        notify-send -a "ASUS TUF" -h string:x-canonical-private-synchronous:kbd "Подсветка клавиатуры" "${2:-med}" 2>/dev/null || true
+        ;;
 esac

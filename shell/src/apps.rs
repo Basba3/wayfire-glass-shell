@@ -199,6 +199,8 @@ impl AppRegistry {
 
         let mut cmd = Command::new(&prog);
         cmd.args(&args)
+            .env_remove("VK_ICD_FILENAMES")
+            .env_remove("VK_DRIVER_FILES")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

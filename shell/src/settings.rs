@@ -82,6 +82,9 @@ enum SliderId {
     SpringDamping,
     WayfireAnimMs,
     VswitchMs,
+    MouseCursorSpeed,
+    MouseScrollSpeed,
+    KeyboardBacklight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -744,6 +747,32 @@ impl SettingsWindow {
             SliderId::SpringDamping => self.config.animations.spring_damping = val.round(),
             SliderId::WayfireAnimMs => self.config.animations.wayfire_anim_ms = ((val / 10.0).round() as u32) * 10,
             SliderId::VswitchMs => self.config.animations.vswitch_ms = ((val / 10.0).round() as u32) * 10,
+            SliderId::MouseCursorSpeed => {
+                let speed = ((val * 10.0).round() / 10.0).clamp(-1.0, 1.0);
+                let _ = std::process::Command::new("/home/klew/wayfire-glass-shell/update-input.sh")
+                    .arg("mouse-speed")
+                    .arg(format!("{:.1}", speed))
+                    .spawn();
+            }
+            SliderId::MouseScrollSpeed => {
+                let speed = ((val * 10.0).round() / 10.0).clamp(0.2, 5.0);
+                let _ = std::process::Command::new("/home/klew/wayfire-glass-shell/update-input.sh")
+                    .arg("mouse-scroll")
+                    .arg(format!("{:.1}", speed))
+                    .spawn();
+            }
+            SliderId::KeyboardBacklight => {
+                let lvl = match val.round() as i32 {
+                    0 => "off",
+                    1 => "low",
+                    2 => "med",
+                    _ => "high",
+                };
+                let _ = std::process::Command::new("/home/klew/wayfire-glass-shell/update-input.sh")
+                    .arg("kbd-led")
+                    .arg(lvl)
+                    .spawn();
+            }
         }
         self.dirty = true;
         if persist_ini {
@@ -1522,6 +1551,20 @@ impl SettingsWindow {
         draw.push_rounded_rect_bordered(x, cy + 6.0, w, 58.0, 12.0, [1.0, 1.0, 1.0, 0.04 * alpha], [1.0, 1.0, 1.0, 0.14 * alpha], 1.0);
         draw.push_text_shadowed(ctx, "Раскладка клавиатуры: English (US) / Russian", x + 14.0, cy + 30.0, FontWeight::Semibold, 12.5, scale, [0.96, 0.97, 1.0, 0.94 * alpha]);
         draw.push_text_shadowed(ctx, "Переключение: Win + Space или Alt + Shift", x + 14.0, cy + 50.0, FontWeight::Regular, 11.5, scale, [0.78, 0.81, 0.86, 0.82 * alpha]);
+        cy += 74.0;
+
+        // Mouse & Keyboard hardware controls
+        if cy + 44.0 <= y_bot {
+            self.draw_slider_row(ctx, draw, x, cy, w, SliderId::MouseCursorSpeed, "Чувствительность мыши (Cursor Speed)", 0.0, -1.0, 1.0, "0.0", alpha, scale);
+            cy += 48.0;
+        }
+        if cy + 44.0 <= y_bot {
+            self.draw_slider_row(ctx, draw, x, cy, w, SliderId::MouseScrollSpeed, "Скорость колеса мыши (Scroll Speed)", 1.0, 0.2, 3.0, "1.0×", alpha, scale);
+            cy += 48.0;
+        }
+        if cy + 44.0 <= y_bot {
+            self.draw_slider_row(ctx, draw, x, cy, w, SliderId::KeyboardBacklight, "Подсветка клавиатуры ASUS TUF", 3.0, 0.0, 3.0, "High", alpha, scale);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
