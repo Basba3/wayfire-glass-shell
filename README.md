@@ -10,6 +10,23 @@
 
 **Сверхбыстрый, модульный десктоп-шелл в визуальном стиле macOS (Liquid Glass / VisionOS) с физическим шейдером преломления стекла, пружинными анимациями и нулевым влиянием на FPS в играх.**
 
+<br/>
+
+<img src="assets/screenshots/desktop.jpg" alt="Desktop Overview" width="94%" />
+
+<br/>
+
+| Spotlight Лаунчер | Панель настроек Glass |
+| :---: | :---: |
+| <img src="assets/screenshots/launcher.jpg" width="460" /> | <img src="assets/screenshots/settings.jpg" width="460" /> |
+
+<br/>
+
+<div align="center">
+<h3>Прозрачный Liquid Glass Терминал с Fastfetch</h3>
+<img src="assets/screenshots/terminal.jpg" width="600" />
+</div>
+
 </div>
 
 ---
