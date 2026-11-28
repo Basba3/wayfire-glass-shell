@@ -502,3 +502,16 @@ The XKEYBOARD keymap compiler (xkbcomp) reports:
 Errors from xkbcomp are not fatal to the X server
 EE 2026-11-28 15:25:31.315 - [libinput] event11 - ELAN1200:00 04F3:30BA Touchpad: client bug: event processing lagging behind by 27ms, your system is too slow
 
+II 2026-11-28 15:30:07.028 - [wayfire/src/view/xdg-shell/xdg-toplevel-view.cpp:29] new xdg_shell_stable surface: (null) app-id: (null)
+EE 2026-11-28 15:31:25.513 - [wayfire/plugins/animate/animate.cpp:373] Unknown animation type: ""
+EE 2026-11-28 15:31:28.093 - [wayfire/plugins/animate/animate.cpp:373] Unknown animation type: ""
+EE 2026-11-28 15:31:28.597 - [wayfire/plugins/animate/animate.cpp:373] Unknown animation type: ""
+EE 2026-11-28 15:31:32.999 - [wayfire/plugins/animate/animate.cpp:373] Unknown animation type: ""
+EE 2026-11-28 15:31:33.509 - [wayfire/plugins/animate/animate.cpp:373] Unknown animation type: ""
+EE 2026-11-28 15:31:33.667 - [wayfire/plugins/animate/animate.cpp:373] Unknown animation type: ""
+EE 2026-11-28 15:31:43.978 - [wayfire/plugins/animate/animate.cpp:373] Unknown animation type: ""
+EE 2026-11-28 15:31:44.345 - [wayfire/plugins/animate/animate.cpp:373] Unknown animation type: ""
+EE 2026-11-28 15:31:44.850 - [wayfire/plugins/animate/animate.cpp:373] Unknown animation type: ""
+EE 2026-11-28 15:31:45.321 - [wayfire/plugins/animate/animate.cpp:373] Unknown animation type: ""
+EE 2026-11-28 15:31:46.795 - [wayfire/plugins/animate/animate.cpp:373] Unknown animation type: ""
+EE 2026-11-28 15:31:47.014 - [wayfire/plugins/animate/animate.cpp:373] Unknown animation type: ""
