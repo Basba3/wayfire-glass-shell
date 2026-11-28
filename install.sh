@@ -40,7 +40,7 @@ install_deps() {
         sudo pacman -S --needed --noconfirm \
             wayfire wf-config wayland wayland-protocols wlroots \
             rust cargo clang cmake meson ninja pkgconf git \
-            cava fastfetch btop tty-clock grim slurp wl-copy \
+            cava chafa fastfetch btop tty-clock grim slurp wl-copy \
             brightnessctl pamixer asusctl \
             ttf-font-awesome adobe-source-code-pro-fonts || true
     elif [[ "$OS_ID" == "fedora" || "$OS_LIKE" =~ "fedora" ]]; then
@@ -48,7 +48,7 @@ install_deps() {
         sudo dnf install -y \
             wayfire wayfire-devel wayland-devel wayland-protocols-devel \
             rust cargo clang cmake meson ninja-build pkgconf-pkg-config git \
-            cava fastfetch btop grim slurp wl-clipboard \
+            cava chafa fastfetch btop grim slurp wl-clipboard \
             brightnessctl pamixer || true
     elif [[ "$OS_ID" == "ubuntu" || "$OS_ID" == "debian" || "$OS_LIKE" =~ "debian" ]]; then
         echo "Используется apt..."
@@ -56,7 +56,7 @@ install_deps() {
         sudo apt-get install -y \
             wayfire libwayfire-dev libwlroots-dev libwayland-dev wayland-protocols \
             build-essential cargo rustc clang cmake meson ninja-build pkg-config git \
-            btop grim slurp wl-clipboard brightnessctl pamixer || true
+            chafa btop grim slurp wl-clipboard brightnessctl pamixer || true
     else
         echo -e "${YELLOW}Неизвестный дистрибутив. Убедитесь, что установлены Wayfire, Rust, Ninja и Meson.${NC}"
     fi
@@ -80,6 +80,7 @@ chmod +x "${PROJECT_DIR}/start-wayfire-glass.sh"
 chmod +x "${PROJECT_DIR}/restore-wallpaper.sh"
 chmod +x "${PROJECT_DIR}/screenshot.sh"
 chmod +x "${PROJECT_DIR}/fn-actions.sh"
+chmod +x "${PROJECT_DIR}/update-input.sh"
 
 sudo mkdir -p /usr/share/wayland-sessions
 sudo cp -f "${PROJECT_DIR}/wayfire-glass.desktop" /usr/share/wayland-sessions/
@@ -90,6 +91,10 @@ mkdir -p "${USER_HOME}/Pictures/Wallpapers"
 
 if [ ! -f "${USER_HOME}/.config/wayfire.ini" ]; then
     cp "${PROJECT_DIR}/config/wayfire.ini" "${USER_HOME}/.config/wayfire.ini"
+fi
+
+if [ ! -f "${USER_HOME}/.config/glass-shell/config.toml" ] && [ -f "${PROJECT_DIR}/config/config.toml" ]; then
+    cp "${PROJECT_DIR}/config/config.toml" "${USER_HOME}/.config/glass-shell/config.toml"
 fi
 
 # 6. Terminal & Waifu-Fastfetch Setup

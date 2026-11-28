@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Wayfire (Liquid Glass)
+Comment=macOS-inspired Wayfire session with Liquid Glass & Rust Shell
+Exec=/home/klew/wayfire-glass-shell/start-wayfire-glass.sh
+Type=Application
+DesktopNames=Wayfire

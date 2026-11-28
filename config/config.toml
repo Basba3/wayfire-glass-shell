@@ -1,0 +1,150 @@
+custom_hotkeys = []
+
+[[widgets]]
+id = 1
+name = "Аудио-визуализатор (cli-visualizer)"
+command = "vis"
+x = 20
+y = 886
+width = 1880
+height = 180
+font_size = 12.0
+glass_alpha = 0.07999999821186066
+enabled = true
+
+[[widgets]]
+id = 3
+name = "Монитор системы (btop)"
+command = "btop"
+x = 0
+y = 36
+width = 640
+height = 410
+font_size = 11.5
+glass_alpha = 0.07999999821186066
+enabled = true
+
+[[widgets]]
+id = 4
+name = "Информация о системе (fastfetch)"
+command = "fastfetch --logo-type small --pipe false"
+x = 0
+y = 454
+width = 600
+height = 295
+font_size = 11.0
+glass_alpha = 0.07999999821186066
+enabled = true
+
+[[widgets]]
+id = 5
+name = "Минималистичные часы (tty-clock)"
+command = "tty-clock -c -s"
+x = 144
+y = 146
+width = 340
+height = 145
+font_size = 13.0
+glass_alpha = 0.07999999821186066
+enabled = false
+
+[[widgets]]
+id = 6
+name = "Спектр звука (Cava)"
+command = "cava"
+x = 178
+y = 180
+width = 480
+height = 180
+font_size = 12.0
+glass_alpha = 0.07999999821186066
+enabled = false
+
+[[widgets]]
+id = 7
+name = "Календарь на 3 месяца (cal)"
+command = "cal -3"
+x = 212
+y = 214
+width = 290
+height = 180
+font_size = 12.0
+glass_alpha = 0.07999999821186066
+enabled = false
+
+[[widgets]]
+id = 8
+name = "Температуры и датчики (sensors)"
+command = "watch -n 2 -c sensors"
+x = 246
+y = 248
+width = 440
+height = 240
+font_size = 11.5
+glass_alpha = 0.07999999821186066
+enabled = false
+
+[[widgets]]
+id = 9
+name = "Свободное место на дисках (df -h)"
+command = "watch -n 5 -c df -h"
+x = 280
+y = 282
+width = 520
+height = 200
+font_size = 11.5
+glass_alpha = 0.07999999821186066
+enabled = false
+
+[[widgets]]
+id = 10
+name = "Диспетчер задач (htop)"
+command = "htop"
+x = 314
+y = 56
+width = 640
+height = 360
+font_size = 11.0
+glass_alpha = 0.07999999821186066
+enabled = false
+
+[[widgets]]
+id = 11
+name = "d"
+command = "nyancat"
+x = 1366
+y = 388
+width = 540
+height = 400
+font_size = 12.5
+glass_alpha = 0.07999999821186066
+enabled = true
+
+[wallpaper]
+current_path = "/home/klew/Pictures/Wallpapers/12.jpg"
+folder = "/home/klew/Pictures/Wallpapers"
+auto_rotate_minutes = 0
+
+[appearance]
+blur_iterations = 2
+blur_offset = 1.850000023841858
+refraction_strength = 10.0
+chromatic_aberration = 0.3199999928474426
+corner_radius = 21.0
+tint_alpha = 0.019999999552965164
+menubar_height = 28
+dock_icon_size = 46.0
+dock_magnify = 1.4600000381469727
+dock_autohide = false
+
+[animations]
+spring_stiffness = 440.0
+spring_damping = 34.0
+wayfire_anim_ms = 250
+vswitch_ms = 260
+
+[performance]
+pause_on_fullscreen = false
+direct_scanout = true
+
+[system_hotkeys]
