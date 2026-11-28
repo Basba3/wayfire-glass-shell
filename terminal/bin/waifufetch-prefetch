@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+POOL_DIR="$HOME/.cache/waifufetch-pool"
+LOCK_FILE="$POOL_DIR/.prefetch.lock"
+MAX_POOL=10
+
+mkdir -p "$POOL_DIR"
+
+# Чистим зависшие временные загрузки старше 2 минут
+find "$POOL_DIR" -maxdepth 1 -name '.tmp_*' -mmin +2 -delete 2>/dev/null || true
+
+if [[ -f "$LOCK_FILE" ]]; then
+    lock_age=$(( $(date +%s) - $(stat -c %Y "$LOCK_FILE" 2>/dev/null || echo 0) ))
+    [[ $lock_age -lt 30 ]] && exit 0
+fi
+touch "$LOCK_FILE"
+trap 'rm -f "$LOCK_FILE"' EXIT
+
+render_art() {
+    local img="$1"
+    local art="${img%.*}.art"
+    python3 - "$img" << 'PY' 2>/dev/null || true
+import sys
+from PIL import Image
+p = sys.argv[1]
+with Image.open(p) as im:
+    im = im.convert("RGBA")
+    im.thumbnail((420, 420))
+    im.save(p, optimize=True)
+PY
+    /usr/bin/chafa -f symbols --colors truecolor \
+        --symbols=block+stipple --fill=all --relative=off \
+        --size=36x18 --probe=off "$img" 2>/dev/null \
+        | sed -E $'s/\x1b\\[[?]25[lh]//g; s/\r$//' > "$art" || rm -f "$art"
+    [[ -s "$art" ]] || rm -f "$art"
+}
+
+if [[ "${1:-}" == "--rerender" ]]; then
+    shopt -s nullglob
+    for f in "$POOL_DIR"/waifu_*.{png,jpg,jpeg,webp}; do
+        render_art "$f"
+    done
+    exit 0
+fi
+
+fetch_one() {
+    local url=""
+    url=$(curl -sf --max-time 4 "https://nekos.best/api/v2/waifu" 2>/dev/null | jq -r '.results[0].url // empty' 2>/dev/null || true)
+    if [[ -z "$url" ]]; then
+        url=$(curl -sf --max-time 4 "https://api.waifu.im/search?included_tags=waifu&is_nsfw=false" 2>/dev/null | jq -r '.images[0].url // empty' 2>/dev/null || true)
+    fi
+    [[ -z "$url" ]] && return 1
+
+    local ext="${url##*.}"
+    ext="${ext%%\?*}"
+    case "${ext,,}" in
+        jpg|jpeg|png|webp) ;;
+        *) ext="jpg" ;;
+    esac
+
+    local tmp="$POOL_DIR/.tmp_$$.$ext"
+    if curl -sfL --max-time 8 "$url" -o "$tmp" && [[ -s "$tmp" ]]; then
+        local out="$POOL_DIR/waifu_$(date +%s%N).$ext"
+        mv "$tmp" "$out"
+        render_art "$out"
+        mkdir -p /tmp/waifu
+        cp "$out" /tmp/waifu/img 2>/dev/null || true
+        printf 'sfw|0|safe|waifu\n%s\n' "$url" > /tmp/waifu/meta.txt 2>/dev/null || true
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+fetch_one || true
+
+# Держим в пуле не более MAX_POOL свежих элементов
+mapfile -t imgs < <(ls -1t "$POOL_DIR"/waifu_*.{png,jpg,jpeg,webp} 2>/dev/null || true)
+if (( ${#imgs[@]} > MAX_POOL )); then
+    for (( i=MAX_POOL; i<${#imgs[@]}; i++ )); do
+        rm -f "${imgs[$i]}" "${imgs[$i]%.*}.art"
+    done
+fi

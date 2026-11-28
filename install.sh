@@ -75,7 +75,7 @@ cd "${PROJECT_DIR}/shell"
 cargo build --release
 
 # 5. Session Setup & Desktop Entry
-echo -e "\n${BOLD}[5/5] Регистрация сессии Wayland...${NC}"
+echo -e "\n${BOLD}[5/6] Регистрация сессии Wayland...${NC}"
 chmod +x "${PROJECT_DIR}/start-wayfire-glass.sh"
 chmod +x "${PROJECT_DIR}/restore-wallpaper.sh"
 chmod +x "${PROJECT_DIR}/screenshot.sh"
@@ -92,5 +92,41 @@ if [ ! -f "${USER_HOME}/.config/wayfire.ini" ]; then
     cp "${PROJECT_DIR}/config/wayfire.ini" "${USER_HOME}/.config/wayfire.ini"
 fi
 
-echo -e "\n${GREEN}${BOLD}✓ Установка успешно завершена!${NC}"
+# 6. Terminal & Waifu-Fastfetch Setup
+echo -e "\n${BOLD}[6/6] Настройка Liquid Glass терминала (Kitty + Fastfetch + Waifu art cache)...${NC}"
+mkdir -p "${USER_HOME}/.config/kitty"
+mkdir -p "${USER_HOME}/.local/bin"
+mkdir -p "${USER_HOME}/.cache/waifufetch-pool"
+
+# Копируем конфиг Kitty с поддержкой прозрачности и размытия
+if [ ! -f "${USER_HOME}/.config/kitty/kitty.conf" ]; then
+    cp -f "${PROJECT_DIR}/terminal/kitty/kitty.conf" "${USER_HOME}/.config/kitty/kitty.conf"
+fi
+
+# Устанавливаем сверхбыстрый waifu-fastfetch и предзагрузчик артов
+cp -f "${PROJECT_DIR}/terminal/bin/waifu-fastfetch" "${USER_HOME}/.local/bin/waifu-fastfetch"
+cp -f "${PROJECT_DIR}/terminal/bin/waifufetch-prefetch" "${USER_HOME}/.local/bin/waifufetch-prefetch"
+chmod +x "${USER_HOME}/.local/bin/waifu-fastfetch" "${USER_HOME}/.local/bin/waifufetch-prefetch"
+
+# Интеграция в fish и bash
+if command -v fish &>/dev/null; then
+    mkdir -p "${USER_HOME}/.config/fish"
+    if ! grep -q "waifu-fastfetch" "${USER_HOME}/.config/fish/config.fish" 2>/dev/null; then
+        cat "${PROJECT_DIR}/terminal/config.fish" >> "${USER_HOME}/.config/fish/config.fish"
+    fi
+fi
+
+if [ -f "${USER_HOME}/.bashrc" ]; then
+    if ! grep -q "waifu-fastfetch" "${USER_HOME}/.bashrc"; then
+        echo 'export PATH="$HOME/.local/bin:$PATH"' >> "${USER_HOME}/.bashrc"
+        echo '[[ $- == *i* ]] && which waifu-fastfetch &>/dev/null && waifu-fastfetch' >> "${USER_HOME}/.bashrc"
+    fi
+fi
+
+# Первичная генерация кэша арт-пула
+if [ -x "${USER_HOME}/.local/bin/waifufetch-prefetch" ]; then
+    "${USER_HOME}/.local/bin/waifufetch-prefetch" &
+fi
+
+echo -e "\n${GREEN}${BOLD}✓ Установка и тюнинг терминала успешно завершены!${NC}"
 echo -e "Вы можете войти в сессию ${CYAN}Wayfire Liquid Glass${NC} через экран входа SDDM / GDM / LightDM."

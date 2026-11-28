@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+POOL_DIR="$HOME/.cache/waifufetch-pool"
+shopt -s nullglob
+arts=("$POOL_DIR"/waifu_*.art)
+imgs=("$POOL_DIR"/waifu_*.{png,jpg,jpeg,webp})
+shopt -u nullglob
+
+if (( ${#arts[@]} > 0 )); then
+    pick="${arts[$((RANDOM % ${#arts[@]}))]}"
+    fastfetch --file-raw "$pick" --pipe false 2>/dev/null || fastfetch
+elif (( ${#imgs[@]} > 0 )); then
+    pick="${imgs[$((RANDOM % ${#imgs[@]}))]}"
+    /usr/bin/chafa -f symbols --colors truecolor --symbols=block+stipple --fill=all --relative=off --size=36x18 --probe=off "$pick" 2>/dev/null \
+        | sed -E $'s/\x1b\\[[?]25[lh]//g; s/\r$//' \
+        | fastfetch --file-raw - --pipe false 2>/dev/null || fastfetch
+else
+    fastfetch --logo-type small
+fi
+
+# Асинхронная подкачка следующей картинки в кэш без задержки терминала
+if [[ -x "$HOME/.local/bin/waifufetch-prefetch" ]]; then
+    setsid -f "$HOME/.local/bin/waifufetch-prefetch" </dev/null >/dev/null 2>&1 || true
+fi
