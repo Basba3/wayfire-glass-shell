@@ -140,6 +140,8 @@ enum HitAction {
     ToggleDockAutohide,
     TogglePauseFullscreen,
     ToggleDirectScanout,
+    ToggleMouseFlatProfile,
+    ToggleMouseNaturalScroll,
     // Hotkeys tab
     SelectHotkeyRow(usize),
     RecordHotkeyRow(usize),
@@ -191,6 +193,13 @@ pub struct SettingsWindow {
     hovered_pos: Option<(f32, f32)>,
     hitboxes: Vec<HitRect>,
     active_slider: Option<(SliderId, f32, f32, f32, f32)>,
+
+    // Mouse & input cached settings
+    mouse_speed: f32,
+    mouse_scroll: f32,
+    mouse_is_flat: bool,
+    mouse_natural_scroll: bool,
+    kbd_backlight: f32,
 
     // Hotkeys state
     entries: Vec<HotkeyEntry>,
@@ -245,6 +254,11 @@ impl SettingsWindow {
             hovered_pos: None,
             hitboxes: Vec::with_capacity(96),
             active_slider: None,
+            mouse_speed: -0.5,
+            mouse_scroll: 1.0,
+            mouse_is_flat: true,
+            mouse_natural_scroll: true,
+            kbd_backlight: 3.0,
             entries: Vec::new(),
             filtered_indices: Vec::new(),
             search_query: String::new(),
@@ -302,6 +316,7 @@ impl SettingsWindow {
         self.width = SETTINGS_WIDTH;
         self.height = SETTINGS_HEIGHT;
         self.config = load_shell_config();
+        self.reload_input_settings();
         self.scroll_px = 0.0;
         self.status_banner.clear();
         self.recording_uid = None;
@@ -608,6 +623,26 @@ impl SettingsWindow {
                 self.dirty = true;
                 return Some(SettingsAction::PerformanceChanged);
             }
+            HitAction::ToggleMouseFlatProfile => {
+                self.mouse_is_flat = !self.mouse_is_flat;
+                let prof = if self.mouse_is_flat { "flat" } else { "adaptive" };
+                let _ = std::process::Command::new("/home/klew/wayfire-glass-shell/update-input.sh")
+                    .arg("mouse-profile")
+                    .arg(prof)
+                    .spawn();
+                self.dirty = true;
+                return None;
+            }
+            HitAction::ToggleMouseNaturalScroll => {
+                self.mouse_natural_scroll = !self.mouse_natural_scroll;
+                let val = if self.mouse_natural_scroll { "true" } else { "false" };
+                let ini_path = wayfire_ini_path();
+                let mut ini = IniEditor::load(&ini_path);
+                ini.set("input", "natural_scroll", val);
+                let _ = ini.save(&ini_path);
+                self.dirty = true;
+                return None;
+            }
             HitAction::SelectHotkeyRow(r) => {
                 self.selected_row = r;
                 self.recording_uid = None;
@@ -748,21 +783,24 @@ impl SettingsWindow {
             SliderId::WayfireAnimMs => self.config.animations.wayfire_anim_ms = ((val / 10.0).round() as u32) * 10,
             SliderId::VswitchMs => self.config.animations.vswitch_ms = ((val / 10.0).round() as u32) * 10,
             SliderId::MouseCursorSpeed => {
-                let speed = ((val * 10.0).round() / 10.0).clamp(-1.0, 1.0);
+                let speed = ((val * 20.0).round() / 20.0).clamp(-1.0, 1.0);
+                self.mouse_speed = speed;
                 let _ = std::process::Command::new("/home/klew/wayfire-glass-shell/update-input.sh")
                     .arg("mouse-speed")
-                    .arg(format!("{:.1}", speed))
+                    .arg(format!("{:.2}", speed))
                     .spawn();
             }
             SliderId::MouseScrollSpeed => {
                 let speed = ((val * 10.0).round() / 10.0).clamp(0.2, 5.0);
+                self.mouse_scroll = speed;
                 let _ = std::process::Command::new("/home/klew/wayfire-glass-shell/update-input.sh")
                     .arg("mouse-scroll")
                     .arg(format!("{:.1}", speed))
                     .spawn();
             }
             SliderId::KeyboardBacklight => {
-                let lvl = match val.round() as i32 {
+                self.kbd_backlight = val.round();
+                let lvl = match self.kbd_backlight as i32 {
                     0 => "off",
                     1 => "low",
                     2 => "med",
@@ -797,6 +835,27 @@ impl SettingsWindow {
             | SliderId::WayfireAnimMs
             | SliderId::VswitchMs => Some(SettingsAction::AnimationsChanged),
             _ => Some(SettingsAction::AppearanceChanged),
+        }
+    }
+
+    fn reload_input_settings(&mut self) {
+        let p = wayfire_ini_path();
+        let ini = IniEditor::load(&p);
+        if let Some(s) = ini.get("input", "mouse_cursor_speed") {
+            if let Ok(v) = s.trim().parse::<f32>() {
+                self.mouse_speed = v.clamp(-1.0, 1.0);
+            }
+        }
+        if let Some(s) = ini.get("input", "mouse_scroll_speed") {
+            if let Ok(v) = s.trim().parse::<f32>() {
+                self.mouse_scroll = v.clamp(0.2, 5.0);
+            }
+        }
+        if let Some(s) = ini.get("input", "mouse_accel_profile") {
+            self.mouse_is_flat = s.trim() == "flat";
+        }
+        if let Some(s) = ini.get("input", "natural_scroll") {
+            self.mouse_natural_scroll = s.trim() == "true";
         }
     }
 
@@ -1555,15 +1614,35 @@ impl SettingsWindow {
 
         // Mouse & Keyboard hardware controls
         if cy + 44.0 <= y_bot {
-            self.draw_slider_row(ctx, draw, x, cy, w, SliderId::MouseCursorSpeed, "Чувствительность мыши (Cursor Speed)", 0.0, -1.0, 1.0, "0.0", alpha, scale);
+            let spd_txt = format!("{:.2}", self.mouse_speed);
+            self.draw_slider_row(ctx, draw, x, cy, w, SliderId::MouseCursorSpeed, "Чувствительность мыши (Cursor Speed)", self.mouse_speed, -1.0, 1.0, &spd_txt, alpha, scale);
             cy += 48.0;
         }
         if cy + 44.0 <= y_bot {
-            self.draw_slider_row(ctx, draw, x, cy, w, SliderId::MouseScrollSpeed, "Скорость колеса мыши (Scroll Speed)", 1.0, 0.2, 3.0, "1.0×", alpha, scale);
+            let scr_txt = format!("{:.1}×", self.mouse_scroll);
+            self.draw_slider_row(ctx, draw, x, cy, w, SliderId::MouseScrollSpeed, "Скорость колеса мыши (Scroll Speed)", self.mouse_scroll, 0.2, 3.0, &scr_txt, alpha, scale);
             cy += 48.0;
         }
         if cy + 44.0 <= y_bot {
-            self.draw_slider_row(ctx, draw, x, cy, w, SliderId::KeyboardBacklight, "Подсветка клавиатуры ASUS TUF", 3.0, 0.0, 3.0, "High", alpha, scale);
+            draw.push_rounded_rect_bordered(x, cy, w, 44.0, 12.0, [GLASS_FILL[0], GLASS_FILL[1], GLASS_FILL[2], GLASS_FILL[3] * alpha], [1.0, 1.0, 1.0, 0.16 * alpha], 1.0);
+            draw.push_text_shadowed(ctx, "Прямой ввод без акселерации (Flat / Gaming Profile)", x + 14.0, cy + 27.0, FontWeight::Semibold, 12.5, scale, [0.98, 0.98, 1.0, 0.95 * alpha]);
+            self.draw_toggle(draw, x + w - 58.0, cy + 10.0, self.mouse_is_flat, alpha, HitAction::ToggleMouseFlatProfile);
+            cy += 48.0;
+        }
+        if cy + 44.0 <= y_bot {
+            draw.push_rounded_rect_bordered(x, cy, w, 44.0, 12.0, [GLASS_FILL[0], GLASS_FILL[1], GLASS_FILL[2], GLASS_FILL[3] * alpha], [1.0, 1.0, 1.0, 0.16 * alpha], 1.0);
+            draw.push_text_shadowed(ctx, "Естественная прокрутка мыши (Natural Scroll)", x + 14.0, cy + 27.0, FontWeight::Semibold, 12.5, scale, [0.98, 0.98, 1.0, 0.95 * alpha]);
+            self.draw_toggle(draw, x + w - 58.0, cy + 10.0, self.mouse_natural_scroll, alpha, HitAction::ToggleMouseNaturalScroll);
+            cy += 48.0;
+        }
+        if cy + 44.0 <= y_bot {
+            let lvl_txt = match self.kbd_backlight.round() as i32 {
+                0 => "Выкл",
+                1 => "Низкая",
+                2 => "Средняя",
+                _ => "Макс",
+            };
+            self.draw_slider_row(ctx, draw, x, cy, w, SliderId::KeyboardBacklight, "Подсветка клавиатуры ASUS TUF", self.kbd_backlight, 0.0, 3.0, lvl_txt, alpha, scale);
         }
     }
 
