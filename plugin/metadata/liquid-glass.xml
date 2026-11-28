@@ -1,0 +1,98 @@
+<?xml version="1.0"?>
+<wayfire>
+  <plugin name="liquid-glass">
+    <_short>Liquid Glass</_short>
+    <_long>Real-time macOS-style optical Liquid Glass refraction, chromatic dispersion, Dual-Kawase blur, and Fresnel rim lighting with fullscreen direct scanout bypass.</_long>
+    <category>Effects</category>
+
+    <option name="enabled_for" type="string">
+      <_short>Enabled for</_short>
+      <_long>View matcher criteria for surfaces receiving Liquid Glass.</_long>
+      <default>(app_id contains "wayfire-glass-")</default>
+    </option>
+
+    <option name="blur_iterations" type="int">
+      <_short>Dual-Kawase iterations</_short>
+      <_long>Number of downsample/upsample passes for the Dual-Kawase background blur.</_long>
+      <default>3</default>
+      <min>0</min>
+      <max>6</max>
+    </option>
+
+    <option name="blur_offset" type="double">
+      <_short>Blur sample offset</_short>
+      <_long>Pixel sampling stride per Kawase pass.</_long>
+      <default>2.0</default>
+      <min>0.2</min>
+      <max>8.0</max>
+    </option>
+
+    <option name="corner_radius" type="double">
+      <_short>Default squircle corner radius</_short>
+      <_long>Default corner radius in logical pixels when not overridden per-surface via IPC.</_long>
+      <default>18.0</default>
+      <min>0.0</min>
+      <max>64.0</max>
+    </option>
+
+    <option name="refraction_strength" type="double">
+      <_short>Refraction lens strength</_short>
+      <_long>Optical normal refraction displacement intensity near curved glass edges.</_long>
+      <default>34.0</default>
+      <min>0.0</min>
+      <max>80.0</max>
+    </option>
+
+    <option name="ior" type="double">
+      <_short>Index of refraction</_short>
+      <_long>Optical index of refraction (glass ~1.45 - 1.55).</_long>
+      <default>1.54</default>
+      <min>1.0</min>
+      <max>2.5</max>
+    </option>
+
+    <option name="dispersion" type="double">
+      <_short>Chromatic dispersion</_short>
+      <_long>RGB channel separation strength across the refracting glass bevel.</_long>
+      <default>0.20</default>
+      <min>0.0</min>
+      <max>1.0</max>
+    </option>
+
+    <option name="bevel_width" type="double">
+      <_short>Bevel width</_short>
+      <_long>Width in logical pixels of the curved refractive rim.</_long>
+      <default>22.0</default>
+      <min>2.0</min>
+      <max>64.0</max>
+    </option>
+
+    <option name="fresnel_intensity" type="double">
+      <_short>Fresnel rim highlight</_short>
+      <_long>Specular rim reflection intensity along the glass bezel.</_long>
+      <default>0.52</default>
+      <min>0.0</min>
+      <max>1.0</max>
+    </option>
+
+    <option name="saturation" type="double">
+      <_short>Background vibrancy saturation</_short>
+      <_long>Color saturation boost behind translucent glass surfaces.</_long>
+      <default>1.15</default>
+      <min>0.5</min>
+      <max>2.5</max>
+    </option>
+
+    <option name="tint_color" type="color">
+      <_short>Glass tint color</_short>
+      <_long>Subtle achromatic neutral tint mixed with the refracted background.</_long>
+      <default>0.95 0.95 0.95 0.10</default>
+    </option>
+
+    <option name="bypass_on_fullscreen" type="bool">
+      <_short>Bypass on fullscreen games</_short>
+      <_long>Suspend Liquid Glass compositing when a fullscreen window is promoted for zero-overhead direct scanout.</_long>
+      <default>true</default>
+    </option>
+  </plugin>
+</wayfire>

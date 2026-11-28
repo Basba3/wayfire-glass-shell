@@ -1,0 +1,15 @@
+[DIAG after wayland] VmRSS:	    5284 kB
+[DIAG after wayland] RssAnon:	     528 kB
+[DIAG after wayland] RssFile:	    4756 kB
+[DIAG after apps] VmRSS:	    5856 kB
+[DIAG after apps] RssAnon:	     908 kB
+[DIAG after apps] RssFile:	    4948 kB
+[DIAG after ipc] VmRSS:	    5920 kB
+[DIAG after ipc] RssAnon:	     908 kB
+[DIAG after ipc] RssFile:	    5012 kB
+[DIAG after renderer+fonts] VmRSS:	  128952 kB
+[DIAG after renderer+fonts] RssAnon:	   17084 kB
+[DIAG after renderer+fonts] RssFile:	  111856 kB
+[DIAG after modules] VmRSS:	  129016 kB
+[DIAG after modules] RssAnon:	   17112 kB
+[DIAG after modules] RssFile:	  111892 kB
