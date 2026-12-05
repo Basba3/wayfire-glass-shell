@@ -359,6 +359,30 @@ impl TermGrid {
             *cell = TermCell::default();
         }
     }
+
+    fn visual_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let prime: u64 = 0x100000001b3;
+        for c in self.cells() {
+            h ^= c.ch as u64;
+            h = h.wrapping_mul(prime);
+            if c.ch != ' ' {
+                for v in c.fg {
+                    h ^= v.to_bits() as u64;
+                    h = h.wrapping_mul(prime);
+                }
+                h ^= c.bold as u64;
+                h = h.wrapping_mul(prime);
+            }
+            if let Some(bg) = c.bg {
+                for v in bg {
+                    h ^= v.to_bits() as u64;
+                    h = h.wrapping_mul(prime);
+                }
+            }
+        }
+        h
+    }
 }
 
 impl Perform for TermGrid {
@@ -1085,8 +1109,11 @@ impl WidgetEngine {
         for (id, bytes, eof) in events {
             if let Some(rt) = self.widgets.get_mut(&id) {
                 if !bytes.is_empty() {
+                    let prev_hash = rt.grid.visual_hash();
                     rt.parser.advance(&mut rt.grid, &bytes);
-                    rt.dirty = true;
+                    if rt.grid.visual_hash() != prev_hash {
+                        rt.dirty = true;
+                    }
                 }
                 if eof {
                     // Keep last rendered frame visible (ideal for one-shot fastfetch!)
@@ -1371,7 +1398,7 @@ fn build_widget_draw_list(
     } else {
         [GLASS_BORDER[0], GLASS_BORDER[1], GLASS_BORDER[2], GLASS_BORDER[3] * 0.78]
     };
-    draw.push_rounded_rect_bordered(
+    draw.push_rounded_rect_glass(
         0.5,
         0.5,
         w - 1.0,
@@ -1380,16 +1407,17 @@ fn build_widget_draw_list(
         [GLASS_FILL[0], GLASS_FILL[1], GLASS_FILL[2], bg_alpha],
         border_col,
         if edit_mode { 1.4 } else { 1.0 },
+        0.045,
     );
 
     let scale = rt.scale.max(1) as f32;
+    let size_px = (rt.config.font_size * scale).round().clamp(6.0, 128.0) as u16;
     let (_, _, cw, lh, asc) = rt.grid_dims_for(ctx);
     let origin_x = 12.0;
     let origin_y = if edit_mode { 28.0 } else { 12.0 };
     let cells = rt.grid.cells();
     let max_rows = ((h - origin_y - 8.0) / lh).floor().max(1.0) as usize;
     let render_rows = rt.grid.rows.min(max_rows);
-    let mut utf8_buf = [0u8; 4];
 
     for r in 0..render_rows {
         let cell_y = origin_y + r as f32 * lh;
@@ -1409,7 +1437,6 @@ fn build_widget_draw_list(
             if draw_block_element(draw, cell.ch, cell_x, cell_y, cw, lh, cell.fg) {
                 continue;
             }
-            let s = cell.ch.encode_utf8(&mut utf8_buf);
             let fg = if cell.bold {
                 [
                     (cell.fg[0] * 1.12).min(1.0),
@@ -1420,7 +1447,7 @@ fn build_widget_draw_list(
             } else {
                 cell.fg
             };
-            draw.push_text(ctx, s, cell_x, baseline_y, FontWeight::Mono, rt.config.font_size, scale, fg);
+            draw.push_glyph_char(ctx, cell.ch, cell_x, baseline_y, FontWeight::Mono, size_px, scale, fg);
         }
     }
 

@@ -31,6 +31,7 @@ pub enum DockAction {
     FocusWindow(u64),
     RestoreAndFocusWindow(u64),
     MinimizeWindow(u64),
+    CloseWindow(u64),
     LaunchApp(DesktopApp),
     ToggleLauncher,
     OpenSettings,
@@ -92,6 +93,7 @@ pub struct Dock {
     pub base_icon_size: f32,
     pub max_magnify_scale: f32,
     pub autohide_enabled: bool,
+    pub manual_game_mode: bool,
     pub context_menu: Option<DockContextMenu>,
 }
 
@@ -124,10 +126,18 @@ impl Dock {
             base_icon_size: BASE_ICON_SIZE,
             max_magnify_scale: MAX_MAGNIFY_SCALE,
             autohide_enabled: false,
+            manual_game_mode: false,
             context_menu: None,
         };
         dock.sync_windows(&WayfireStateSnapshot::default(), apps);
         dock
+    }
+
+    pub fn set_manual_game_mode(&mut self, active: bool, state: &WayfireStateSnapshot) {
+        if self.manual_game_mode != active {
+            self.manual_game_mode = active;
+            self.update_overlap_and_hide_target(state);
+        }
     }
 
     pub fn create_surface(&self, wayland: &mut WaylandAppState) {
@@ -303,14 +313,40 @@ impl Dock {
             icon_size: BASE_ICON_SIZE,
         });
 
-        self.slots = next_slots;
-        self.recompute_layout();
+        let unchanged = self.slots.len() == next_slots.len()
+            && self
+                .slots
+                .iter()
+                .zip(next_slots.iter())
+                .all(|(a, b)| {
+                    a.app_id == b.app_id
+                        && a.is_pinned == b.is_pinned
+                        && a.is_launcher_button == b.is_launcher_button
+                        && a.window_ids == b.window_ids
+                        && a.focused == b.focused
+                        && a.any_minimized == b.any_minimized
+                });
+
+        let prev_fs = self.fullscreen_hidden;
+        let prev_ov = self.overlapped_by_window;
+
+        if !unchanged {
+            self.slots = next_slots;
+            self.recompute_layout();
+            self.dirty = true;
+        }
         self.update_overlap_and_hide_target(state);
-        self.dirty = true;
+        if prev_fs != self.fullscreen_hidden || prev_ov != self.overlapped_by_window {
+            self.dirty = true;
+        }
     }
 
     fn update_overlap_and_hide_target(&mut self, state: &WayfireStateSnapshot) {
-        self.fullscreen_hidden = state.fullscreen_active;
+        self.fullscreen_hidden =
+            state.fullscreen_active || state.game_active || self.manual_game_mode;
+        if self.fullscreen_hidden && self.context_menu.take().is_some() {
+            self.dirty = true;
+        }
         let out_w = state
             .focused_output
             .as_ref()
@@ -327,7 +363,7 @@ impl Dock {
 
         let dock_w = (self.capsule_rect[2] as f64).max(160.0);
         let dock_x = (out_w - dock_w) * 0.5;
-        let dock_top = out_h - (CAPSULE_HEIGHT + CAPSULE_BOTTOM_OFFSET) as f64 - 4.0;
+        let dock_top = out_h - (self.capsule_height() + CAPSULE_BOTTOM_OFFSET) as f64 - 4.0;
 
         self.overlapped_by_window = state.windows.iter().any(|w| {
             if !w.mapped || w.minimized {
@@ -380,17 +416,33 @@ impl Dock {
 
     fn refresh_hide_target(&mut self) {
         if self.fullscreen_hidden {
-            self.hide_spring.snap(1.0);
-            self.recompute_layout();
-            self.dirty = true;
+            self.pointer_inside = false;
+            self.bottom_edge_hovered = false;
+            self.hovered_idx = None;
+            if self.context_menu.take().is_some() {
+                self.dirty = true;
+            }
+            if (self.hide_spring.value - 1.0).abs() > 0.001
+                || (self.hide_spring.target - 1.0).abs() > 0.001
+            {
+                self.hide_spring.snap(1.0);
+                self.recompute_layout();
+                self.dirty = true;
+            }
             return;
         }
         let should_hide = self.autohide_enabled
             && self.overlapped_by_window
             && !self.bottom_edge_hovered
             && !self.pointer_inside;
-        self.hide_spring
-            .set_target(if should_hide { 1.0 } else { 0.0 });
+        let target = if should_hide { 1.0 } else { 0.0 };
+        if should_hide && self.context_menu.take().is_some() {
+            self.dirty = true;
+        }
+        if (self.hide_spring.target - target).abs() > 0.001 {
+            self.hide_spring.set_target(target);
+            self.dirty = true;
+        }
     }
 
     pub fn snap_hide_to_target(&mut self) {
@@ -408,17 +460,24 @@ impl Dock {
     }
 
     pub fn on_pointer_motion(&mut self, x: f64, y: f64) {
+        if self.fullscreen_hidden {
+            return;
+        }
         let px = x as f32;
         let py = y as f32;
         let sh = self.surface_height as f32;
         let [cx, cy, cw, _ch] = self.capsule_rect;
         let near_bottom = py >= sh - 14.0 && px >= cx - 32.0 && px <= cx + cw + 32.0;
-        let in_capsule = !self.fullscreen_hidden
-            && self.hide_spring.value < 0.45
+        let in_capsule = self.hide_spring.value < 0.45
             && px >= cx - 8.0
             && px <= cx + cw + 8.0
             && py >= cy - 22.0
             && py <= sh;
+
+        let prev_px = self.pointer_x;
+        let prev_in = self.pointer_inside;
+        let prev_bottom = self.bottom_edge_hovered;
+        let prev_hovered = self.hovered_idx;
 
         self.pointer_x = px;
         self.pointer_y = py;
@@ -426,11 +485,9 @@ impl Dock {
         if let Some(menu) = &mut self.context_menu {
             if px >= menu.x && px <= menu.x + menu.width && py >= menu.y && py <= menu.y + menu.height {
                 let row = ((py - menu.y - 8.0) / 28.0).floor() as usize;
-                if row < menu.items.len() {
-                    if menu.hovered_idx != Some(row) {
-                        menu.hovered_idx = Some(row);
-                        self.dirty = true;
-                    }
+                if row < menu.items.len() && menu.hovered_idx != Some(row) {
+                    menu.hovered_idx = Some(row);
+                    self.dirty = true;
                 }
             } else if menu.hovered_idx.is_some() {
                 menu.hovered_idx = None;
@@ -443,7 +500,14 @@ impl Dock {
         self.hover_presence.set_target(if in_capsule { 1.0 } else { 0.0 });
         self.refresh_hide_target();
         self.update_hover_targets();
-        self.dirty = true;
+
+        if (in_capsule && (px - prev_px).abs() > 0.25)
+            || prev_in != self.pointer_inside
+            || prev_bottom != self.bottom_edge_hovered
+            || prev_hovered != self.hovered_idx
+        {
+            self.dirty = true;
+        }
     }
 
     pub fn on_pointer_leave(&mut self) {
@@ -495,39 +559,59 @@ impl Dock {
             && self.pointer_y >= cy
             && self.pointer_y <= cy + ch;
 
-        // Handle right click (button 0x111): open context menu
+        // Handle right click (button 0x111): open context menu tailored to hovered slot
         if button == 0x111 {
             if inside_capsule {
-                let menu_w = 210.0;
-                let menu_h = 92.0;
-                let menu_x = (self.pointer_x - menu_w * 0.5).clamp(8.0, self.surface_width as f32 - menu_w - 8.0);
-                let menu_y = (cy - menu_h - 10.0).max(4.0);
-                let items = vec![
-                    ContextMenuItem {
-                        label: "Настройки Glass...".to_string(),
-                        action: DockAction::OpenSettings,
-                    },
-                    ContextMenuItem {
-                        label: "Все приложения (Win+D)".to_string(),
-                        action: DockAction::ToggleLauncher,
-                    },
-                    ContextMenuItem {
-                        label: "Свернуть / Развернуть".to_string(),
-                        action: if let Some(idx) = self.hit_test_slot(self.pointer_x, self.pointer_y) {
-                            if let Some(&wid) = self.slots[idx].window_ids.first() {
-                                if self.slots[idx].any_minimized {
+                let mut items = Vec::new();
+                if let Some(idx) = self.hit_test_slot(self.pointer_x, self.pointer_y) {
+                    let slot = &self.slots[idx];
+                    if !slot.is_launcher_button {
+                        if let Some(&wid) = slot.window_ids.first() {
+                            items.push(ContextMenuItem {
+                                label: if slot.any_minimized {
+                                    "Развернуть окно".to_string()
+                                } else {
+                                    "Свернуть окно".to_string()
+                                },
+                                action: if slot.any_minimized {
                                     DockAction::RestoreAndFocusWindow(wid)
                                 } else {
                                     DockAction::MinimizeWindow(wid)
-                                }
-                            } else {
-                                DockAction::ToggleLauncher
+                                },
+                            });
+                            if let Some(app) = &slot.desktop_app {
+                                items.push(ContextMenuItem {
+                                    label: "Новое окно".to_string(),
+                                    action: DockAction::LaunchApp(app.clone()),
+                                });
                             }
-                        } else {
-                            DockAction::ToggleLauncher
-                        },
-                    },
-                ];
+                            items.push(ContextMenuItem {
+                                label: "Закрыть окно".to_string(),
+                                action: DockAction::CloseWindow(wid),
+                            });
+                        } else if let Some(app) = &slot.desktop_app {
+                            items.push(ContextMenuItem {
+                                label: format!("Открыть {}", slot.label),
+                                action: DockAction::LaunchApp(app.clone()),
+                            });
+                        }
+                    }
+                }
+                if items.is_empty() {
+                    items.push(ContextMenuItem {
+                        label: "Все приложения (Win+D)".to_string(),
+                        action: DockAction::ToggleLauncher,
+                    });
+                }
+                items.push(ContextMenuItem {
+                    label: "Настройки Glass...".to_string(),
+                    action: DockAction::OpenSettings,
+                });
+
+                let menu_w = 216.0;
+                let menu_h = items.len() as f32 * 28.0 + 12.0;
+                let menu_x = (self.pointer_x - menu_w * 0.5).clamp(8.0, self.surface_width as f32 - menu_w - 8.0);
+                let menu_y = (cy - menu_h - 10.0).max(4.0);
                 self.context_menu = Some(DockContextMenu {
                     x: menu_x,
                     y: menu_y,
@@ -577,6 +661,26 @@ impl Dock {
         }
 
         None
+    }
+
+    pub fn on_pointer_axis(&mut self, delta_y: f64) -> Option<DockAction> {
+        if self.hide_spring.value > 0.45 {
+            return None;
+        }
+        let idx = self.hovered_idx?;
+        let slot = self.slots.get(idx)?;
+        let &wid = slot.window_ids.first()?;
+        if delta_y < 0.0 {
+            if slot.any_minimized {
+                Some(DockAction::RestoreAndFocusWindow(wid))
+            } else {
+                Some(DockAction::FocusWindow(wid))
+            }
+        } else if delta_y > 0.0 && !slot.any_minimized {
+            Some(DockAction::MinimizeWindow(wid))
+        } else {
+            None
+        }
     }
 
     fn hit_test_slot(&self, px: f32, py: f32) -> Option<usize> {
@@ -733,7 +837,9 @@ impl Dock {
 
         let sh = self.surface_height as i32;
         let sw = self.surface_width as i32;
-        let rect = if vis_alpha <= 0.05 {
+        let rect = if self.fullscreen_hidden {
+            (0, 0, 0, 0)
+        } else if vis_alpha <= 0.05 {
             // Keep a narrow 4px bottom-edge hot trigger bar so moving cursor down pops the Dock up
             let rx = (cx - 24.0).floor().max(0.0) as i32;
             let rw = (cw + 48.0).ceil().min((sw - rx).max(4) as f32) as i32;
@@ -749,7 +855,9 @@ impl Dock {
         if self.last_input_rect != Some(rect) {
             if let Some(surf) = wayland.surface(SurfaceRole::Dock) {
                 if let Ok(region) = Region::new(&wayland.compositor_state) {
-                    region.add(rect.0, rect.1, rect.2, rect.3);
+                    if rect.2 > 0 && rect.3 > 0 {
+                        region.add(rect.0, rect.1, rect.2, rect.3);
+                    }
                     surf.wl_surface().set_input_region(Some(region.wl_region()));
                     self.last_input_rect = Some(rect);
                 }
@@ -789,8 +897,8 @@ impl Dock {
             [0.0, 0.0, 0.0, 0.24 * vis_alpha],
         );
 
-        // Neutral transparent frosted glass overlay + subtle rim
-        draw.push_rounded_rect_bordered(
+        // Neutral transparent frosted glass overlay + top sheen glaze
+        draw.push_rounded_rect_glass(
             cx,
             cy,
             cw,
@@ -799,6 +907,7 @@ impl Dock {
             [GLASS_FILL[0], GLASS_FILL[1], GLASS_FILL[2], GLASS_FILL[3] * vis_alpha],
             [GLASS_BORDER[0], GLASS_BORDER[1], GLASS_BORDER[2], GLASS_BORDER[3] * vis_alpha],
             1.0,
+            0.055 * vis_alpha,
         );
 
         // Inner top specular sheen line
@@ -879,18 +988,24 @@ impl Dock {
                 draw.push_icon(&icon, ix, iy, isize, isize, alpha, 0.0);
             }
 
-            // Active / Running indicator dot beneath icon
+            // Active / Running pill indicator beneath icon (macOS Tahoe pill highlight)
             if !slot.window_ids.is_empty() {
-                let dot_y = cy + ch - 6.0;
-                let dot_r = if slot.focused { 2.8 } else { 2.2 };
-                let dot_col = if slot.focused {
-                    [1.0, 1.0, 1.0, 0.98 * vis_alpha]
+                let pill_y = cy + ch - 7.5;
+                let (pill_w, pill_col) = if slot.focused {
+                    (12.0, [1.0, 1.0, 1.0, 0.98 * vis_alpha])
                 } else if slot.any_minimized {
-                    [1.0, 0.78, 0.32, 0.90 * vis_alpha]
+                    (5.0, [1.0, 0.78, 0.32, 0.92 * vis_alpha])
                 } else {
-                    [1.0, 1.0, 1.0, 0.68 * vis_alpha]
+                    (5.0, [1.0, 1.0, 1.0, 0.72 * vis_alpha])
                 };
-                draw.push_circle(slot.center_x, dot_y, dot_r, dot_col);
+                draw.push_rounded_rect(
+                    slot.center_x - pill_w * 0.5,
+                    pill_y,
+                    pill_w,
+                    3.2,
+                    1.6,
+                    pill_col,
+                );
             }
         }
 

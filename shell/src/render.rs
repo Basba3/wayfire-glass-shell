@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::future::Future;
@@ -156,6 +157,32 @@ impl DrawList {
         border_color: [f32; 4],
         border_width: f32,
     ) {
+        self.push_rounded_rect_glass(
+            x,
+            y,
+            w,
+            h,
+            radius,
+            fill_color,
+            border_color,
+            border_width,
+            0.0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_rounded_rect_glass(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        fill_color: [f32; 4],
+        border_color: [f32; 4],
+        border_width: f32,
+        sheen_alpha: f32,
+    ) {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
@@ -166,7 +193,7 @@ impl DrawList {
             rect: [x, y, w, h],
             fill_color,
             border_color,
-            params: [radius.max(0.0), border_width.max(0.0), 0.0, 0.0],
+            params: [radius.max(0.0), border_width.max(0.0), 0.0, sheen_alpha.max(0.0)],
         });
     }
 
@@ -269,6 +296,40 @@ impl DrawList {
             cursor_x += glyph.advance_px * inv_scale;
         }
         cursor_x - x
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_glyph_char(
+        &mut self,
+        ctx: &mut RenderContext,
+        ch: char,
+        x: f32,
+        y_baseline: f32,
+        weight: FontWeight,
+        size_px: u16,
+        scale: f32,
+        color: [f32; 4],
+    ) {
+        if color[3] <= 0.001 {
+            return;
+        }
+        let inv_scale = 1.0 / scale.max(1.0);
+        let glyph = ctx.rasterize_glyph(weight, ch, size_px);
+        if glyph.width > 0 && glyph.height > 0 {
+            let gw = glyph.width as f32 * inv_scale;
+            let gh = glyph.height as f32 * inv_scale;
+            let gx = (x + glyph.xmin as f32 * inv_scale).round_to_grid(inv_scale);
+            let gy = (y_baseline + glyph.top_y as f32 * inv_scale).round_to_grid(inv_scale);
+            self.tex_items.push(TexBatchItem {
+                tex_id: 0,
+                instance: TexInstance {
+                    rect: [gx, gy, gw, gh],
+                    uv_rect: glyph.uv,
+                    color,
+                    params: [1.0, 0.0, gw, gh],
+                },
+            });
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -447,6 +508,9 @@ struct LazyFont {
     units_per_em: f32,
     ascender: f32,
     descender: f32,
+    ascii_advances: [u16; 128],
+    fallback_advance: u16,
+    unicode_advances: RefCell<HashMap<char, u16>>,
 }
 
 impl Clone for LazyFont {
@@ -456,6 +520,9 @@ impl Clone for LazyFont {
             units_per_em: self.units_per_em,
             ascender: self.ascender,
             descender: self.descender,
+            ascii_advances: self.ascii_advances,
+            fallback_advance: self.fallback_advance,
+            unicode_advances: RefCell::new(self.unicode_advances.borrow().clone()),
         }
     }
 }
@@ -471,12 +538,40 @@ impl LazyFont {
         let units_per_em = (face.units_per_em() as f32).max(1.0);
         let ascender = face.ascender() as f32;
         let descender = face.descender() as f32;
+        let fallback_advance = (units_per_em * 0.45) as u16;
+        let mut ascii_advances = [fallback_advance; 128];
+        for (i, slot) in ascii_advances.iter_mut().enumerate() {
+            let ch = i as u8 as char;
+            if let Some(adv) = face.glyph_index(ch).and_then(|gid| face.glyph_hor_advance(gid)) {
+                *slot = adv;
+            }
+        }
         Some(Self {
             data: Arc::new(backing),
             units_per_em,
             ascender,
             descender,
+            ascii_advances,
+            fallback_advance,
+            unicode_advances: RefCell::new(HashMap::with_capacity(128)),
         })
+    }
+
+    fn hor_advance_units(&self, ch: char) -> u16 {
+        let code = ch as u32;
+        if code < 128 {
+            return self.ascii_advances[code as usize];
+        }
+        if let Some(&cached) = self.unicode_advances.borrow().get(&ch) {
+            return cached;
+        }
+        let face = self.face();
+        let adv = face
+            .glyph_index(ch)
+            .and_then(|gid| face.glyph_hor_advance(gid))
+            .unwrap_or(self.fallback_advance);
+        self.unicode_advances.borrow_mut().insert(ch, adv);
+        adv
     }
 
     fn face(&self) -> Face<'_> {
@@ -599,6 +694,7 @@ struct GpuBackend {
     queue: wgpu::Queue,
     surface_format: wgpu::TextureFormat,
     alpha_mode: wgpu::CompositeAlphaMode,
+    present_mode: wgpu::PresentMode,
     globals_bgl: wgpu::BindGroupLayout,
     tex_bgl: wgpu::BindGroupLayout,
     shape_pipeline: wgpu::RenderPipeline,
@@ -611,6 +707,8 @@ struct GpuBackend {
     icon_sampler: wgpu::Sampler,
     glyph_sampler: wgpu::Sampler,
     atlas: GlyphAtlas,
+    tex_scratch: Vec<TexInstance>,
+    runs_scratch: Vec<(u64, u32, u32)>,
 }
 
 pub struct RenderSurface {
@@ -677,23 +775,18 @@ impl RenderContext {
         let scale = scale.max(1.0);
         let size_px = (size_pt * scale).round().clamp(6.0, 128.0);
         let font = self.fonts.get(weight);
-        let face = font.face();
         let px_scale = size_px / font.units_per_em;
         let inv_scale = 1.0 / scale;
 
-        let mut width_px = 0.0f32;
+        let mut width_units = 0u32;
         for ch in text.chars() {
-            let adv_units = face
-                .glyph_index(ch)
-                .and_then(|gid| face.glyph_hor_advance(gid))
-                .unwrap_or((font.units_per_em * 0.45) as u16);
-            width_px += adv_units as f32 * px_scale;
+            width_units += font.hor_advance_units(ch) as u32;
         }
         let ascent = font.ascender * px_scale * inv_scale;
         let height = (font.ascender - font.descender) * px_scale * inv_scale;
 
         TextMetrics {
-            width: width_px * inv_scale,
+            width: (width_units as f32 * px_scale) * inv_scale,
             height,
             ascent,
         }
@@ -703,13 +796,9 @@ impl RenderContext {
         let scale = scale.max(1.0);
         let size_px = (size_pt * scale).round().clamp(6.0, 128.0);
         let font = self.fonts.get(FontWeight::Mono);
-        let face = font.face();
         let px_scale = size_px / font.units_per_em;
         let inv_scale = 1.0 / scale;
-        let adv_units = face
-            .glyph_index('M')
-            .and_then(|gid| face.glyph_hor_advance(gid))
-            .unwrap_or((font.units_per_em * 0.60) as u16);
+        let adv_units = font.hor_advance_units('M');
         let cell_w = (adv_units as f32 * px_scale * inv_scale).max(5.0);
         let ascent = (font.ascender * px_scale * inv_scale).max(4.0);
         let line_h = ((font.ascender - font.descender) * px_scale * inv_scale * 1.12).max(cell_w * 1.6);
@@ -740,7 +829,6 @@ impl RenderContext {
         let scale = scale.max(1.0);
         let size_px = (size_pt * scale).round().clamp(6.0, 128.0);
         let font = self.fonts.get(weight);
-        let face = font.face();
         let px_scale = size_px / font.units_per_em;
         let inv_scale = 1.0 / scale;
         let ellip_w = self.measure_text("...", weight, size_pt, scale).width;
@@ -748,11 +836,7 @@ impl RenderContext {
         let mut acc = String::new();
         let mut width = 0.0f32;
         for ch in text.chars() {
-            let adv_units = face
-                .glyph_index(ch)
-                .and_then(|gid| face.glyph_hor_advance(gid))
-                .unwrap_or((font.units_per_em * 0.45) as u16);
-            let adv = adv_units as f32 * px_scale * inv_scale;
+            let adv = font.hor_advance_units(ch) as f32 * px_scale * inv_scale;
             if width + adv + ellip_w > max_width {
                 break;
             }
@@ -808,6 +892,14 @@ impl RenderContext {
             wgpu::CompositeAlphaMode::Inherit
         } else {
             caps.alpha_modes[0]
+        };
+
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+            wgpu::PresentMode::Immediate
+        } else {
+            wgpu::PresentMode::Fifo
         };
 
         let globals_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1063,6 +1155,7 @@ impl RenderContext {
             queue,
             surface_format,
             alpha_mode,
+            present_mode,
             globals_bgl,
             tex_bgl,
             shape_pipeline,
@@ -1075,6 +1168,8 @@ impl RenderContext {
             icon_sampler,
             glyph_sampler,
             atlas,
+            tex_scratch: Vec::with_capacity(512),
+            runs_scratch: Vec::with_capacity(32),
         });
     }
 
@@ -1129,8 +1224,8 @@ impl RenderContext {
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: phys_w,
             height: phys_h,
-            present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 1,
+            present_mode: gpu.present_mode,
+            desired_maximum_frame_latency: 2,
             alpha_mode: gpu.alpha_mode,
             view_formats: vec![],
         };
@@ -1307,6 +1402,22 @@ impl RenderContext {
         self.icons_by_id.remove(&id);
     }
 
+    /// Free transient launcher/settings icon textures when modals close so idle VRAM stays minimal.
+    pub fn evict_icons_of_size(&mut self, target_px: u32) {
+        let mut drop_ids = Vec::new();
+        self.icons.retain(|(name, _, px), tex| {
+            if !name.starts_with("tray:") && *px == target_px {
+                drop_ids.push(tex.id);
+                false
+            } else {
+                true
+            }
+        });
+        for id in drop_ids {
+            self.icons_by_id.remove(&id);
+        }
+    }
+
     fn rasterize_glyph(&mut self, weight: FontWeight, ch: char, size_px: u16) -> CachedGlyph {
         let key = GlyphKey {
             weight,
@@ -1480,23 +1591,23 @@ impl RenderContext {
                 .write_buffer(&gpu.shape_ib, 0, bytemuck::cast_slice(&draw.shapes));
         }
 
-        // Order tex items by texture ID? Keep painter order by batching contiguous same-tex runs.
-        let mut tex_instances: Vec<TexInstance> = Vec::with_capacity(draw.tex_items.len());
-        let mut runs: Vec<(u64, u32, u32)> = Vec::new();
+        // Batch contiguous same-tex runs using zero-alloc scratch buffers.
+        gpu.tex_scratch.clear();
+        gpu.runs_scratch.clear();
         for item in &draw.tex_items {
-            let idx = tex_instances.len() as u32;
-            tex_instances.push(item.instance);
-            if let Some(last) = runs.last_mut() {
+            let idx = gpu.tex_scratch.len() as u32;
+            gpu.tex_scratch.push(item.instance);
+            if let Some(last) = gpu.runs_scratch.last_mut() {
                 if last.0 == item.tex_id && last.1 + last.2 == idx {
                     last.2 += 1;
                     continue;
                 }
             }
-            runs.push((item.tex_id, idx, 1));
+            gpu.runs_scratch.push((item.tex_id, idx, 1));
         }
-        if !tex_instances.is_empty() {
+        if !gpu.tex_scratch.is_empty() {
             gpu.queue
-                .write_buffer(&gpu.tex_ib, 0, bytemuck::cast_slice(&tex_instances));
+                .write_buffer(&gpu.tex_ib, 0, bytemuck::cast_slice(&gpu.tex_scratch));
         }
 
         let view = frame
@@ -1531,13 +1642,13 @@ impl RenderContext {
                 pass.draw(0..4, 0..draw.shapes.len() as u32);
             }
 
-            if !runs.is_empty() {
+            if !gpu.runs_scratch.is_empty() {
                 pass.set_pipeline(&gpu.tex_pipeline);
                 pass.set_bind_group(0, &surf.globals_bg, &[]);
                 pass.set_vertex_buffer(0, gpu.quad_vb.slice(..));
                 pass.set_vertex_buffer(1, gpu.tex_ib.slice(..));
 
-                for (tex_id, start, count) in runs {
+                for &(tex_id, start, count) in &gpu.runs_scratch {
                     if tex_id == 0 {
                         pass.set_bind_group(1, &gpu.atlas.bind_group, &[]);
                         pass.draw(0..4, start..start + count);
@@ -1615,7 +1726,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let aa = 0.75 / max(u_globals.scale, 1.0);
     let outer_mask = 1.0 - smoothstep(-aa, aa, d);
-    let fc = vec4<f32>(in.fill_color.rgb * in.fill_color.a, in.fill_color.a);
+    let top_t = clamp(1.0 - in.local_pos.y / max(in.size.y, 1.0), 0.0, 1.0);
+    let sheen_a = in.params.w * pow(top_t, 2.0);
+    let eff_a = clamp(in.fill_color.a + sheen_a, 0.0, 1.0);
+    let fc = vec4<f32>(in.fill_color.rgb * eff_a + vec3<f32>(sheen_a * 0.65), eff_a);
 
     let bw = in.params.y;
     var combined = fc;

@@ -105,36 +105,23 @@ y = 56
 width = 640
 height = 360
 font_size = 11.0
-glass_alpha = 0.07999999821186066
+glass_alpha = 0.08
 enabled = false
 
-[[widgets]]
-id = 11
-name = "d"
-command = "nyancat"
-x = 1366
-y = 388
-width = 540
-height = 400
-font_size = 12.5
-glass_alpha = 0.07999999821186066
-enabled = true
-
 [wallpaper]
-current_path = "/home/klew/Pictures/Wallpapers/12.jpg"
-folder = "/home/klew/Pictures/Wallpapers"
+folder = "~/Pictures/Wallpapers"
 auto_rotate_minutes = 0
 
 [appearance]
 blur_iterations = 2
-blur_offset = 1.850000023841858
-refraction_strength = 10.0
-chromatic_aberration = 0.3199999928474426
-corner_radius = 21.0
-tint_alpha = 0.019999999552965164
+blur_offset = 1.95
+refraction_strength = 20.0
+chromatic_aberration = 0.25
+corner_radius = 20.0
+tint_alpha = 0.05
 menubar_height = 28
 dock_icon_size = 46.0
-dock_magnify = 1.4600000381469727
+dock_magnify = 1.46
 dock_autohide = false
 
 [animations]
@@ -144,7 +131,7 @@ wayfire_anim_ms = 250
 vswitch_ms = 260
 
 [performance]
-pause_on_fullscreen = false
+pause_on_fullscreen = true
 direct_scanout = true
 
 [system_hotkeys]

@@ -120,11 +120,25 @@ pub struct WayfireStateSnapshot {
     pub focused_view: Option<WindowInfo>,
     pub windows: Vec<WindowInfo>,
     pub fullscreen_active: bool,
+    pub game_active: bool,
     pub active_app_id: String,
     pub active_title: String,
     pub liquid_glass_available: bool,
     pub liquid_glass_enabled: bool,
     pub fullscreen_glass_outputs: Vec<String>,
+}
+
+pub fn is_game_window(w: &WindowInfo) -> bool {
+    let aid = w.app_id.to_lowercase();
+    let title = w.title.to_lowercase();
+    aid == "dota2"
+        || aid.contains("dota2")
+        || title == "dota 2"
+        || aid.starts_with("steam_app_")
+        || aid == "cs2"
+        || aid == "deadlock"
+        || aid == "gamescope"
+        || aid == "hl2_linux"
 }
 
 #[derive(Debug, Deserialize)]
@@ -394,6 +408,10 @@ impl WayfireIpc {
                 .iter()
                 .any(|o| o == name)
         });
+        let game_from_focused = focused_view
+            .as_ref()
+            .filter(|v| v.is_user_toplevel() && !v.minimized)
+            .is_some_and(is_game_window);
 
         let active_app_id = focused_view
             .as_ref()
@@ -410,6 +428,7 @@ impl WayfireIpc {
         self.state.focused_view = focused_view;
         self.state.windows = windows;
         self.state.fullscreen_active = fs_from_view || fs_from_list || fs_from_plugin;
+        self.state.game_active = self.state.fullscreen_active || game_from_focused;
         self.state.active_app_id = active_app_id;
         self.state.active_title = active_title;
         self.dirty = true;
@@ -509,7 +528,7 @@ impl WayfireIpc {
     ) -> Result<RegistrationToken, String>
     where
         D: 'static,
-        F: FnMut(&mut D) + 'static,
+        F: FnMut(&mut D, bool) + 'static,
     {
         let path = self
             .socket_path
@@ -578,9 +597,11 @@ impl WayfireIpc {
                 if !meaningful && saw_geo && last_geo_refresh.elapsed() >= Duration::from_millis(120) {
                     meaningful = true;
                 }
-                if meaningful {
-                    last_geo_refresh = Instant::now();
-                    on_events(data);
+                if meaningful || disconnected {
+                    if meaningful {
+                        last_geo_refresh = Instant::now();
+                    }
+                    on_events(data, disconnected);
                 }
 
                 if disconnected {

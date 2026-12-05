@@ -19,6 +19,7 @@ use crate::render::{
     DrawList, FontWeight, RenderContext, GLASS_ACTIVE_CAPSULE, GLASS_BORDER, GLASS_FILL,
     GLASS_HOVER_CAPSULE, GLASS_PANEL_FILL,
 };
+use crate::sysinfo::{SysCmd, SystemSnapshot};
 use crate::wallpaper::spawn_native_folder_dialog;
 use crate::wayland::{SurfaceRole, WaylandAppState};
 use crate::widgets::{widget_presets, WidgetPreset};
@@ -39,6 +40,7 @@ pub enum SettingsTab {
     Animations,
     Hotkeys,
     Performance,
+    System,
 }
 
 impl SettingsTab {
@@ -47,9 +49,10 @@ impl SettingsTab {
             (SettingsTab::Widgets, "Виджеты стола", "PTY HUD и визуализаторы"),
             (SettingsTab::Wallpapers, "Обои", "Папка, галерея и таймер"),
             (SettingsTab::Appearance, "Liquid Glass", "Шейдер, MenuBar и Dock"),
-            (SettingsTab::Animations, "Анимации", "Пружины и эффекты окон"),
+            (SettingsTab::Animations, "Анимации и Ввод", "Пружины, мышь и подсветка"),
             (SettingsTab::Hotkeys, "Горячие клавиши", "Бинды и запуск программ"),
             (SettingsTab::Performance, "Игры и GPU", "iGPU, ОЗУ и Direct Scanout"),
+            (SettingsTab::System, "Система", "Wi-Fi, BT, экран и питание"),
         ]
     }
 }
@@ -85,6 +88,8 @@ enum SliderId {
     MouseCursorSpeed,
     MouseScrollSpeed,
     KeyboardBacklight,
+    SysBrightness,
+    SysVolume,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +142,7 @@ enum HitAction {
     OpenWallpaperGallery,
     // Sliders & Switches
     SliderTrack(SliderId, f32, f32, f32, f32), // id, track_x, track_w, min, max
+    ApplyGlassPreset(u8),
     ToggleDockAutohide,
     TogglePauseFullscreen,
     ToggleDirectScanout,
@@ -153,6 +159,8 @@ enum HitAction {
     StartAddHotkeyRecord,
     SaveNewHotkey,
     CancelAddHotkey,
+    // System tab
+    Sys(SysCmd),
 }
 
 struct HitRect {
@@ -173,6 +181,7 @@ pub enum SettingsAction {
     WallpaperSettingsChanged,
     OpenWallpapers,
     PerformanceChanged,
+    Sys(SysCmd),
 }
 
 pub enum SettingsWorkerEvent {
@@ -191,6 +200,7 @@ pub struct SettingsWindow {
     status_banner: String,
     reveal_spring: Spring,
     hovered_pos: Option<(f32, f32)>,
+    hovered_hit_idx: Option<usize>,
     hitboxes: Vec<HitRect>,
     active_slider: Option<(SliderId, f32, f32, f32, f32)>,
 
@@ -234,6 +244,9 @@ pub struct SettingsWindow {
     // Folder picker channel
     worker_rx: Option<calloop_channel::Channel<SettingsWorkerEvent>>,
     worker_tx: calloop_channel::Sender<SettingsWorkerEvent>,
+
+    // Live system state snapshot
+    pub sys_snap: SystemSnapshot,
 }
 
 impl SettingsWindow {
@@ -252,6 +265,7 @@ impl SettingsWindow {
             status_banner: String::new(),
             reveal_spring: Spring::modal(0.0),
             hovered_pos: None,
+            hovered_hit_idx: None,
             hitboxes: Vec::with_capacity(96),
             active_slider: None,
             mouse_speed: -0.5,
@@ -285,6 +299,16 @@ impl SettingsWindow {
             wd_alpha: 0.08,
             worker_rx: Some(worker_rx),
             worker_tx,
+            sys_snap: SystemSnapshot::default(),
+        }
+    }
+
+    pub fn sync_sys_snapshot(&mut self, snap: SystemSnapshot) {
+        if self.sys_snap != snap {
+            self.sys_snap = snap;
+            if self.open && self.tab == SettingsTab::System {
+                self.dirty = true;
+            }
         }
     }
 
@@ -303,6 +327,16 @@ impl SettingsWindow {
     pub fn toggle(&mut self, wayland: &mut WaylandAppState, renderer: &mut RenderContext, apps: &AppRegistry) {
         if self.open {
             self.close(wayland, renderer);
+        } else {
+            self.open(wayland, apps);
+        }
+    }
+
+    pub fn open_tab(&mut self, tab: SettingsTab, wayland: &mut WaylandAppState, apps: &AppRegistry) {
+        self.tab = tab;
+        self.scroll_px = 0.0;
+        if self.open {
+            self.dirty = true;
         } else {
             self.open(wayland, apps);
         }
@@ -352,6 +386,10 @@ impl SettingsWindow {
         self.adding_hotkey = false;
         self.adding_widget = false;
         self.hitboxes.clear();
+        let px_main = (26.0 * self.scale.max(1) as f32).round() as u32;
+        let px_picker = (22.0 * self.scale.max(1) as f32).round() as u32;
+        renderer.evict_icons_of_size(px_main);
+        renderer.evict_icons_of_size(px_picker);
         renderer.destroy_surface(SurfaceRole::Settings);
         wayland.destroy_layer_surface(SurfaceRole::Settings);
     }
@@ -403,17 +441,49 @@ impl SettingsWindow {
     }
 
     pub fn on_pointer_motion(&mut self, x: f64, y: f64) -> Option<SettingsAction> {
-        self.hovered_pos = Some((x as f32, y as f32));
-        self.dirty = true;
+        let px = x as f32;
+        let py = y as f32;
+        self.hovered_pos = Some((px, py));
         if let Some((id, tx, tw, min, max)) = self.active_slider {
-            return self.apply_slider_at(id, x as f32, tx, tw, min, max, false);
+            self.dirty = true;
+            return self.apply_slider_at(id, px, tx, tw, min, max, false);
+        }
+        let next_hit = self
+            .hitboxes
+            .iter()
+            .rposition(|h| px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h);
+        if next_hit != self.hovered_hit_idx {
+            self.hovered_hit_idx = next_hit;
+            self.dirty = true;
         }
         None
     }
 
     pub fn on_pointer_leave(&mut self) {
         self.hovered_pos = None;
-        self.dirty = true;
+        if self.hovered_hit_idx.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    fn max_scroll_for_tab(&self) -> f32 {
+        let view_h = (self.height as f32 - MARGIN * 2.0 - 74.0).max(200.0);
+        let content_h = match self.tab {
+            SettingsTab::Widgets => {
+                let presets_h = 48.0 + 24.0 + widget_presets().len() as f32 * 60.0 + 32.0;
+                presets_h + self.config.widgets.len() as f32 * 80.0
+            }
+            SettingsTab::Appearance => 50.0 + 9.0 * 48.0 + 52.0,
+            SettingsTab::Animations => 4.0 * 52.0 + 74.0 + 5.0 * 48.0,
+            SettingsTab::Hotkeys => 44.0 + self.filtered_indices.len() as f32 * 54.0,
+            SettingsTab::Wallpapers | SettingsTab::Performance => 0.0,
+            SettingsTab::System => {
+                let wifi_n = self.sys_snap.wifi_networks.len().clamp(1, 6) as f32;
+                let bt_n = self.sys_snap.bt_devices.len().clamp(1, 5) as f32;
+                365.0 + wifi_n * 42.0 + bt_n * 42.0
+            }
+        };
+        (content_h - view_h).max(0.0)
     }
 
     pub fn on_pointer_axis(&mut self, delta_y: f64) {
@@ -427,7 +497,11 @@ impl SettingsWindow {
             self.dirty = true;
             return;
         }
-        self.scroll_px = (self.scroll_px + delta_y as f32).clamp(0.0, 900.0);
+        let max_scroll = self.max_scroll_for_tab();
+        if max_scroll <= 0.5 {
+            return;
+        }
+        self.scroll_px = (self.scroll_px + delta_y as f32).clamp(0.0, max_scroll);
         self.dirty = true;
     }
 
@@ -478,6 +552,9 @@ impl SettingsWindow {
                 self.adding_widget = false;
                 self.status_banner.clear();
                 self.dirty = true;
+                if t == SettingsTab::System {
+                    return Some(SettingsAction::Sys(SysCmd::RefreshAll { scan_wifi: false }));
+                }
             }
             HitAction::ToggleGlass => {
                 self.dirty = true;
@@ -604,6 +681,44 @@ impl SettingsWindow {
                 self.active_slider = Some((id, tx, tw, min, max));
                 return self.apply_slider_at(id, px, tx, tw, min, max, true);
             }
+            HitAction::ApplyGlassPreset(preset_id) => {
+                match preset_id {
+                    0 => {
+                        // Кристалл (macOS Tahoe)
+                        self.config.appearance.blur_offset = 1.95;
+                        self.config.appearance.blur_iterations = 3;
+                        self.config.appearance.refraction_strength = 22.0;
+                        self.config.appearance.chromatic_aberration = 0.28;
+                        self.config.appearance.corner_radius = 20.0;
+                        self.config.appearance.tint_alpha = 0.05;
+                        self.status_banner = "Пресет: Кристалл (macOS Tahoe)".to_string();
+                    }
+                    1 => {
+                        // Матовое стекло
+                        self.config.appearance.blur_offset = 3.10;
+                        self.config.appearance.blur_iterations = 4;
+                        self.config.appearance.refraction_strength = 12.0;
+                        self.config.appearance.chromatic_aberration = 0.10;
+                        self.config.appearance.corner_radius = 18.0;
+                        self.config.appearance.tint_alpha = 0.16;
+                        self.status_banner = "Пресет: Матовое стекло".to_string();
+                    }
+                    _ => {
+                        // Игровой минимум (наименьшая нагрузка iGPU)
+                        self.config.appearance.blur_offset = 1.40;
+                        self.config.appearance.blur_iterations = 1;
+                        self.config.appearance.refraction_strength = 8.0;
+                        self.config.appearance.chromatic_aberration = 0.0;
+                        self.config.appearance.corner_radius = 16.0;
+                        self.config.appearance.tint_alpha = 0.04;
+                        self.status_banner = "Пресет: Минимальная нагрузка".to_string();
+                    }
+                }
+                let _ = save_shell_config(&self.config);
+                self.sync_appearance_to_ini();
+                self.dirty = true;
+                return Some(SettingsAction::AppearanceChanged);
+            }
             HitAction::ToggleDockAutohide => {
                 self.config.appearance.dock_autohide = !self.config.appearance.dock_autohide;
                 let _ = save_shell_config(&self.config);
@@ -626,10 +741,7 @@ impl SettingsWindow {
             HitAction::ToggleMouseFlatProfile => {
                 self.mouse_is_flat = !self.mouse_is_flat;
                 let prof = if self.mouse_is_flat { "flat" } else { "adaptive" };
-                let _ = std::process::Command::new("/home/klew/wayfire-glass-shell/update-input.sh")
-                    .arg("mouse-profile")
-                    .arg(prof)
-                    .spawn();
+                run_update_input(&["mouse-profile", prof]);
                 self.dirty = true;
                 return None;
             }
@@ -719,6 +831,26 @@ impl SettingsWindow {
                 self.hk_recording = false;
                 self.dirty = true;
             }
+            HitAction::Sys(cmd) => {
+                match &cmd {
+                    SysCmd::ToggleNightLight => self.sys_snap.night_light_on = !self.sys_snap.night_light_on,
+                    SysCmd::ToggleCaffeine => self.sys_snap.caffeine_on = !self.sys_snap.caffeine_on,
+                    SysCmd::ToggleMicMute => self.sys_snap.mic_muted = !self.sys_snap.mic_muted,
+                    SysCmd::ToggleWifi => self.sys_snap.wifi_enabled = !self.sys_snap.wifi_enabled,
+                    SysCmd::ToggleBluetooth => self.sys_snap.bt_powered = !self.sys_snap.bt_powered,
+                    SysCmd::SetPowerProfile(p) => self.sys_snap.power_profile = p.clone(),
+                    SysCmd::ToggleBatteryLimit80 => {
+                        let cur = self.sys_snap.battery_limit_pct.unwrap_or(100);
+                        self.sys_snap.battery_limit_pct = Some(if cur <= 82 { 100 } else { 80 });
+                    }
+                    SysCmd::RefreshAll { scan_wifi: true } => {
+                        self.status_banner = "Сканирование Wi-Fi и устройств…".to_string();
+                    }
+                    _ => {}
+                }
+                self.dirty = true;
+                return Some(SettingsAction::Sys(cmd));
+            }
         }
         None
     }
@@ -785,18 +917,12 @@ impl SettingsWindow {
             SliderId::MouseCursorSpeed => {
                 let speed = ((val * 20.0).round() / 20.0).clamp(-1.0, 1.0);
                 self.mouse_speed = speed;
-                let _ = std::process::Command::new("/home/klew/wayfire-glass-shell/update-input.sh")
-                    .arg("mouse-speed")
-                    .arg(format!("{:.2}", speed))
-                    .spawn();
+                run_update_input(&["mouse-speed", &format!("{:.2}", speed)]);
             }
             SliderId::MouseScrollSpeed => {
                 let speed = ((val * 10.0).round() / 10.0).clamp(0.2, 5.0);
                 self.mouse_scroll = speed;
-                let _ = std::process::Command::new("/home/klew/wayfire-glass-shell/update-input.sh")
-                    .arg("mouse-scroll")
-                    .arg(format!("{:.1}", speed))
-                    .spawn();
+                run_update_input(&["mouse-scroll", &format!("{:.1}", speed)]);
             }
             SliderId::KeyboardBacklight => {
                 self.kbd_backlight = val.round();
@@ -806,10 +932,30 @@ impl SettingsWindow {
                     2 => "med",
                     _ => "high",
                 };
-                let _ = std::process::Command::new("/home/klew/wayfire-glass-shell/update-input.sh")
-                    .arg("kbd-led")
-                    .arg(lvl)
-                    .spawn();
+                run_update_input(&["kbd-led", lvl]);
+            }
+            SliderId::SysBrightness => {
+                let pct = val.round().clamp(5.0, 100.0) as u8;
+                let changed = self.sys_snap.brightness_pct != pct;
+                self.sys_snap.brightness_pct = pct;
+                self.dirty = true;
+                if changed || persist_ini {
+                    return Some(SettingsAction::Sys(SysCmd::SetBrightness(pct)));
+                }
+                return None;
+            }
+            SliderId::SysVolume => {
+                let pct = val.round().clamp(0.0, 120.0) as u8;
+                let changed = self.sys_snap.volume_pct != pct;
+                self.sys_snap.volume_pct = pct;
+                if pct > 0 {
+                    self.sys_snap.volume_muted = false;
+                }
+                self.dirty = true;
+                if changed || persist_ini {
+                    return Some(SettingsAction::Sys(SysCmd::SetVolume(pct)));
+                }
+                return None;
             }
         }
         self.dirty = true;
@@ -1336,7 +1482,7 @@ impl SettingsWindow {
         let y = MARGIN + (base_h - h) * 0.5;
 
         draw.push_soft_shadow(x + 2.0, y + 6.0, w - 4.0, h - 2.0, CARD_RADIUS, 14.0, [0.0, 0.0, 0.0, 0.30 * alpha]);
-        draw.push_rounded_rect_bordered(
+        draw.push_rounded_rect_glass(
             x,
             y,
             w,
@@ -1345,6 +1491,7 @@ impl SettingsWindow {
             [GLASS_PANEL_FILL[0], GLASS_PANEL_FILL[1], GLASS_PANEL_FILL[2], GLASS_PANEL_FILL[3] * alpha],
             [GLASS_BORDER[0], GLASS_BORDER[1], GLASS_BORDER[2], GLASS_BORDER[3] * alpha],
             1.1,
+            0.055 * alpha,
         );
 
         // Left Sidebar
@@ -1432,6 +1579,18 @@ impl SettingsWindow {
             SettingsTab::Animations => self.draw_animations_tab(ctx, draw, cx, view_y, cw, view_bottom, alpha, scale),
             SettingsTab::Hotkeys => self.draw_hotkeys_tab(ctx, apps, draw, cx, view_y, cw, view_bottom, alpha, scale),
             SettingsTab::Performance => self.draw_performance_tab(ctx, draw, cx, view_y, cw, view_bottom, alpha, scale),
+            SettingsTab::System => self.draw_system_tab(ctx, draw, cx, view_y, cw, view_bottom, alpha, scale),
+        }
+
+        // Sleek scrollbar indicator on scrollable tabs
+        let max_scroll = self.max_scroll_for_tab();
+        if max_scroll > 1.0 && !self.adding_hotkey && !self.adding_widget {
+            let track_h = (view_bottom - view_y).max(20.0);
+            let total_h = track_h + max_scroll;
+            let thumb_h = (track_h * (track_h / total_h)).clamp(28.0, track_h);
+            let frac = (self.scroll_px / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = view_y + frac * (track_h - thumb_h);
+            draw.push_rounded_rect(x + w - 8.5, thumb_y, 3.0, thumb_h, 1.5, [1.0, 1.0, 1.0, 0.34 * alpha]);
         }
 
         if self.adding_hotkey {
@@ -1575,6 +1734,23 @@ impl SettingsWindow {
         ];
 
         let mut cy = y_top - self.scroll_px;
+        if cy + 36.0 >= y_top && cy <= y_bot {
+            let bw = ((w - 20.0) / 3.0).floor();
+            let presets = [
+                (0u8, "Кристалл (macOS)"),
+                (1u8, "Матовое стекло"),
+                (2u8, "Минимум iGPU"),
+            ];
+            for (i, (pid, lbl)) in presets.iter().enumerate() {
+                let bx = x + i as f32 * (bw + 10.0);
+                let active = (*pid == 0 && (a.refraction_strength - 22.0).abs() < 1.5 && a.blur_iterations == 3)
+                    || (*pid == 1 && (a.blur_offset - 3.1).abs() < 0.25 && a.blur_iterations == 4)
+                    || (*pid == 2 && a.blur_iterations == 1);
+                self.push_btn(ctx, draw, bx, cy, bw, 32.0, lbl, alpha, active, scale, HitAction::ApplyGlassPreset(*pid));
+            }
+        }
+        cy += 44.0;
+
         for (id, label, val, min, max, val_txt) in rows {
             if cy + 44.0 >= y_top && cy <= y_bot {
                 self.draw_slider_row(ctx, draw, x, cy, w, *id, label, *val, *min, *max, val_txt, alpha, scale);
@@ -1599,43 +1775,45 @@ impl SettingsWindow {
             (SliderId::VswitchMs, "Инерция перелистывания столов (vswitch)", an.vswitch_ms as f32, 100.0, 500.0, format!("{} мс", an.vswitch_ms)),
         ];
 
-        let mut cy = y_top;
+        let mut cy = y_top - self.scroll_px;
         for (id, label, val, min, max, val_txt) in rows {
-            if cy + 44.0 <= y_bot {
+            if cy + 44.0 >= y_top && cy <= y_bot {
                 self.draw_slider_row(ctx, draw, x, cy, w, *id, label, *val, *min, *max, val_txt, alpha, scale);
             }
-            cy += 52.0;
+            cy += 50.0;
         }
 
-        draw.push_rounded_rect_bordered(x, cy + 6.0, w, 58.0, 12.0, [1.0, 1.0, 1.0, 0.04 * alpha], [1.0, 1.0, 1.0, 0.14 * alpha], 1.0);
-        draw.push_text_shadowed(ctx, "Раскладка клавиатуры: English (US) / Russian", x + 14.0, cy + 30.0, FontWeight::Semibold, 12.5, scale, [0.96, 0.97, 1.0, 0.94 * alpha]);
-        draw.push_text_shadowed(ctx, "Переключение: Win + Space или Alt + Shift", x + 14.0, cy + 50.0, FontWeight::Regular, 11.5, scale, [0.78, 0.81, 0.86, 0.82 * alpha]);
-        cy += 74.0;
+        if cy + 62.0 >= y_top && cy <= y_bot {
+            draw.push_rounded_rect_bordered(x, cy + 4.0, w, 56.0, 12.0, [1.0, 1.0, 1.0, 0.04 * alpha], [1.0, 1.0, 1.0, 0.14 * alpha], 1.0);
+            draw.push_text_shadowed(ctx, "Раскладка клавиатуры: English (US) / Russian", x + 14.0, cy + 28.0, FontWeight::Semibold, 12.5, scale, [0.96, 0.97, 1.0, 0.94 * alpha]);
+            draw.push_text_shadowed(ctx, "Переключение: Win + Space или Alt + Shift", x + 14.0, cy + 47.0, FontWeight::Regular, 11.5, scale, [0.78, 0.81, 0.86, 0.82 * alpha]);
+        }
+        cy += 70.0;
 
         // Mouse & Keyboard hardware controls
-        if cy + 44.0 <= y_bot {
+        if cy + 44.0 >= y_top && cy <= y_bot {
             let spd_txt = format!("{:.2}", self.mouse_speed);
             self.draw_slider_row(ctx, draw, x, cy, w, SliderId::MouseCursorSpeed, "Чувствительность мыши (Cursor Speed)", self.mouse_speed, -1.0, 1.0, &spd_txt, alpha, scale);
-            cy += 48.0;
         }
-        if cy + 44.0 <= y_bot {
+        cy += 48.0;
+        if cy + 44.0 >= y_top && cy <= y_bot {
             let scr_txt = format!("{:.1}×", self.mouse_scroll);
             self.draw_slider_row(ctx, draw, x, cy, w, SliderId::MouseScrollSpeed, "Скорость колеса мыши (Scroll Speed)", self.mouse_scroll, 0.2, 3.0, &scr_txt, alpha, scale);
-            cy += 48.0;
         }
-        if cy + 44.0 <= y_bot {
+        cy += 48.0;
+        if cy + 44.0 >= y_top && cy <= y_bot {
             draw.push_rounded_rect_bordered(x, cy, w, 44.0, 12.0, [GLASS_FILL[0], GLASS_FILL[1], GLASS_FILL[2], GLASS_FILL[3] * alpha], [1.0, 1.0, 1.0, 0.16 * alpha], 1.0);
             draw.push_text_shadowed(ctx, "Прямой ввод без акселерации (Flat / Gaming Profile)", x + 14.0, cy + 27.0, FontWeight::Semibold, 12.5, scale, [0.98, 0.98, 1.0, 0.95 * alpha]);
             self.draw_toggle(draw, x + w - 58.0, cy + 10.0, self.mouse_is_flat, alpha, HitAction::ToggleMouseFlatProfile);
-            cy += 48.0;
         }
-        if cy + 44.0 <= y_bot {
+        cy += 48.0;
+        if cy + 44.0 >= y_top && cy <= y_bot {
             draw.push_rounded_rect_bordered(x, cy, w, 44.0, 12.0, [GLASS_FILL[0], GLASS_FILL[1], GLASS_FILL[2], GLASS_FILL[3] * alpha], [1.0, 1.0, 1.0, 0.16 * alpha], 1.0);
             draw.push_text_shadowed(ctx, "Естественная прокрутка мыши (Natural Scroll)", x + 14.0, cy + 27.0, FontWeight::Semibold, 12.5, scale, [0.98, 0.98, 1.0, 0.95 * alpha]);
             self.draw_toggle(draw, x + w - 58.0, cy + 10.0, self.mouse_natural_scroll, alpha, HitAction::ToggleMouseNaturalScroll);
-            cy += 48.0;
         }
-        if cy + 44.0 <= y_bot {
+        cy += 48.0;
+        if cy + 44.0 >= y_top && cy <= y_bot {
             let lvl_txt = match self.kbd_backlight.round() as i32 {
                 0 => "Выкл",
                 1 => "Низкая",
@@ -1748,6 +1926,331 @@ impl SettingsWindow {
         draw.push_rounded_rect_bordered(x, cy, w, 54.0, 14.0, [GLASS_FILL[0], GLASS_FILL[1], GLASS_FILL[2], GLASS_FILL[3] * alpha], [1.0, 1.0, 1.0, 0.18 * alpha], 1.0);
         draw.push_text_shadowed(ctx, "Direct Scanout и bypass Liquid Glass в играх", x + 14.0, cy + 32.0, FontWeight::Semibold, 12.5, scale, [0.98, 0.98, 1.0, 0.96 * alpha]);
         self.draw_toggle(draw, x + w - 58.0, cy + 15.0, self.config.performance.direct_scanout, alpha, HitAction::ToggleDirectScanout);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_system_tab(&mut self, ctx: &mut RenderContext, draw: &mut DrawList, x: f32, y_top: f32, w: f32, y_bot: f32, alpha: f32, scale: f32) {
+        let snap = self.sys_snap.clone();
+        let mut cy = y_top - self.scroll_px;
+
+        let visible = |top: f32, h: f32| top + h >= y_top - 4.0 && top <= y_bot;
+
+        // 1. Sliders: Brightness & Audio Volume
+        if visible(cy, 42.0) {
+            self.draw_slider_row(
+                ctx,
+                draw,
+                x,
+                cy,
+                w,
+                SliderId::SysBrightness,
+                "Яркость экрана (eDP)",
+                snap.brightness_pct as f32,
+                5.0,
+                100.0,
+                &format!("{}%", snap.brightness_pct),
+                alpha,
+                scale,
+            );
+        }
+        cy += 48.0;
+
+        if visible(cy, 42.0) {
+            self.draw_slider_row(
+                ctx,
+                draw,
+                x,
+                cy,
+                w,
+                SliderId::SysVolume,
+                "Громкость звука (PipeWire)",
+                snap.volume_pct as f32,
+                0.0,
+                100.0,
+                if snap.volume_muted {
+                    "Mute".to_string()
+                } else {
+                    format!("{}%", snap.volume_pct)
+                }
+                .as_str(),
+                alpha,
+                scale,
+            );
+        }
+        cy += 50.0;
+
+        // 2. Quick System Toggles strip (Night Light, Caffeine, Mic Mute, Rescan)
+        if visible(cy, 44.0) {
+            let gap = 8.0;
+            let bw = (w - gap * 3.0) / 4.0;
+            let quick: [(&str, bool, SysCmd); 4] = [
+                ("Ночной свет", snap.night_light_on, SysCmd::ToggleNightLight),
+                ("Кофеин (Awake)", snap.caffeine_on, SysCmd::ToggleCaffeine),
+                ("Микр. Mute", snap.mic_muted, SysCmd::ToggleMicMute),
+                ("Обновить всё", false, SysCmd::RefreshAll { scan_wifi: true }),
+            ];
+            for (i, (lbl, active, cmd)) in quick.into_iter().enumerate() {
+                let bx = x + i as f32 * (bw + gap);
+                self.push_btn(ctx, draw, bx, cy, bw, 36.0, lbl, alpha, active, scale, HitAction::Sys(cmd));
+            }
+        }
+        cy += 48.0;
+
+        // 3. Display Refresh Rate & Output Mode
+        if visible(cy, 58.0) {
+            draw.push_rounded_rect_bordered(
+                x,
+                cy,
+                w,
+                54.0,
+                12.0,
+                [GLASS_FILL[0], GLASS_FILL[1], GLASS_FILL[2], GLASS_FILL[3] * alpha],
+                [1.0, 1.0, 1.0, 0.16 * alpha],
+                1.0,
+            );
+            let disp_title = format!(
+                "Экран {}: {} @ {} Hz",
+                snap.display_name, snap.display_mode, snap.display_hz
+            );
+            draw.push_text_shadowed(ctx, &disp_title, x + 14.0, cy + 31.0, FontWeight::Semibold, 12.5, scale, [0.96, 0.98, 1.0, 0.96 * alpha]);
+            if let Some(ref m60) = snap.mode_60 {
+                self.push_btn(
+                    ctx,
+                    draw,
+                    x + w - 188.0,
+                    cy + 11.0,
+                    86.0,
+                    32.0,
+                    "60 Гц",
+                    alpha,
+                    snap.display_hz <= 75,
+                    scale,
+                    HitAction::Sys(SysCmd::SetDisplayMode(m60.clone())),
+                );
+            }
+            if let Some(ref m120) = snap.mode_120 {
+                self.push_btn(
+                    ctx,
+                    draw,
+                    x + w - 96.0,
+                    cy + 11.0,
+                    86.0,
+                    32.0,
+                    "120 Гц",
+                    alpha,
+                    snap.display_hz > 75,
+                    scale,
+                    HitAction::Sys(SysCmd::SetDisplayMode(m120.clone())),
+                );
+            }
+        }
+        cy += 64.0;
+
+        // 4. Power Profile & ASUS TUF Battery Limit / Kbd LED
+        if visible(cy, 96.0) {
+            draw.push_rounded_rect_bordered(
+                x,
+                cy,
+                w,
+                92.0,
+                12.0,
+                [GLASS_FILL[0], GLASS_FILL[1], GLASS_FILL[2], GLASS_FILL[3] * alpha],
+                [1.0, 1.0, 1.0, 0.16 * alpha],
+                1.0,
+            );
+            draw.push_text_shadowed(ctx, "Профиль питания и ASUS TUF", x + 14.0, cy + 25.0, FontWeight::Semibold, 12.5, scale, [0.96, 0.98, 1.0, 0.96 * alpha]);
+            let profiles = [
+                ("Тихий", "Quiet"),
+                ("Баланс", "Balanced"),
+                ("Турбо", "Performance"),
+            ];
+            for (i, (lbl, prof)) in profiles.iter().enumerate() {
+                let active = snap.power_profile.eq_ignore_ascii_case(prof);
+                let bx = x + 14.0 + i as f32 * 96.0;
+                self.push_btn(
+                    ctx,
+                    draw,
+                    bx,
+                    cy + 40.0,
+                    88.0,
+                    34.0,
+                    lbl,
+                    alpha,
+                    active,
+                    scale,
+                    HitAction::Sys(SysCmd::SetPowerProfile((*prof).to_string())),
+                );
+            }
+            let lim = snap.battery_limit_pct.unwrap_or(100);
+            let lim_on = lim <= 82;
+            let lim_lbl = format!("АКБ лимит: {lim}%");
+            self.push_btn(
+                ctx,
+                draw,
+                x + w - 266.0,
+                cy + 40.0,
+                126.0,
+                34.0,
+                &lim_lbl,
+                alpha,
+                lim_on,
+                scale,
+                HitAction::Sys(SysCmd::ToggleBatteryLimit80),
+            );
+            let kbd_lbl = format!("LED: {}", snap.kbd_led_level);
+            self.push_btn(
+                ctx,
+                draw,
+                x + w - 132.0,
+                cy + 40.0,
+                120.0,
+                34.0,
+                &kbd_lbl,
+                alpha,
+                snap.kbd_led_level != "Off",
+                scale,
+                HitAction::Sys(SysCmd::CycleKbdLed),
+            );
+        }
+        cy += 104.0;
+
+        // 5. Wi-Fi Section
+        if visible(cy, 40.0) {
+            let ssid_info = if !snap.wifi_enabled {
+                "Wi-Fi выключен".to_string()
+            } else if snap.wifi_ssid.is_empty() {
+                "Wi-Fi: не подключён".to_string()
+            } else {
+                format!("Wi-Fi: {} ({}%)", snap.wifi_ssid, snap.wifi_signal)
+            };
+            draw.push_text_shadowed(ctx, &ssid_info, x + 4.0, cy + 22.0, FontWeight::Semibold, 13.0, scale, [0.96, 0.98, 1.0, 0.96 * alpha]);
+            self.push_btn(
+                ctx,
+                draw,
+                x + w - 166.0,
+                cy + 2.0,
+                104.0,
+                28.0,
+                "Скан Wi-Fi",
+                alpha,
+                false,
+                scale,
+                HitAction::Sys(SysCmd::RefreshAll { scan_wifi: true }),
+            );
+            self.draw_toggle(draw, x + w - 52.0, cy + 4.0, snap.wifi_enabled, alpha, HitAction::Sys(SysCmd::ToggleWifi));
+        }
+        cy += 38.0;
+
+        if snap.wifi_networks.is_empty() {
+            if visible(cy, 38.0) {
+                let empty_msg = if snap.wifi_enabled { "Нет видимых сетей Wi-Fi (нажмите Скан)" } else { "Включите адаптер Wi-Fi для поиска сетей" };
+                draw.push_text_shadowed(ctx, empty_msg, x + 8.0, cy + 20.0, FontWeight::Regular, 11.5, scale, [0.76, 0.80, 0.88, 0.80 * alpha]);
+            }
+            cy += 42.0;
+        } else {
+            for net in snap.wifi_networks.iter().take(6) {
+                if visible(cy, 38.0) {
+                    draw.push_rounded_rect_bordered(
+                        x,
+                        cy,
+                        w,
+                        36.0,
+                        10.0,
+                        [1.0, 1.0, 1.0, (if net.active { 0.14 } else { 0.05 }) * alpha],
+                        [1.0, 1.0, 1.0, (if net.active { 0.36 } else { 0.14 }) * alpha],
+                        1.0,
+                    );
+                    let row_lbl = if net.security.is_empty() {
+                        format!("{}  ·  {}%", net.ssid, net.signal)
+                    } else {
+                        format!("{}  ·  {}%  ·  {}", net.ssid, net.signal, net.security)
+                    };
+                    draw.push_text_shadowed(
+                        ctx,
+                        &ctx.truncate_text(&row_lbl, w - 140.0, FontWeight::Regular, 12.0, scale),
+                        x + 12.0,
+                        cy + 22.5,
+                        FontWeight::Regular,
+                        12.0,
+                        scale,
+                        [0.95, 0.97, 1.0, 0.95 * alpha],
+                    );
+                    let btn_lbl = if net.active { "Подкл." } else { "Выбрать" };
+                    self.push_btn(
+                        ctx,
+                        draw,
+                        x + w - 110.0,
+                        cy + 4.0,
+                        100.0,
+                        28.0,
+                        btn_lbl,
+                        alpha,
+                        net.active,
+                        scale,
+                        HitAction::Sys(SysCmd::ConnectWifi(net.ssid.clone())),
+                    );
+                }
+                cy += 42.0;
+            }
+        }
+        cy += 8.0;
+
+        // 6. Bluetooth Section
+        if visible(cy, 40.0) {
+            let bt_title = if snap.bt_powered { "Bluetooth устройства" } else { "Bluetooth выключен" };
+            draw.push_text_shadowed(ctx, bt_title, x + 4.0, cy + 22.0, FontWeight::Semibold, 13.0, scale, [0.96, 0.98, 1.0, 0.96 * alpha]);
+            self.draw_toggle(draw, x + w - 52.0, cy + 4.0, snap.bt_powered, alpha, HitAction::Sys(SysCmd::ToggleBluetooth));
+        }
+        cy += 38.0;
+
+        if snap.bt_devices.is_empty() {
+            if visible(cy, 38.0) {
+                draw.push_text_shadowed(ctx, "Нет сопряжённых Bluetooth устройств", x + 8.0, cy + 20.0, FontWeight::Regular, 11.5, scale, [0.76, 0.80, 0.88, 0.80 * alpha]);
+            }
+        } else {
+            for dev in snap.bt_devices.iter().take(5) {
+                if visible(cy, 38.0) {
+                    draw.push_rounded_rect_bordered(
+                        x,
+                        cy,
+                        w,
+                        36.0,
+                        10.0,
+                        [1.0, 1.0, 1.0, (if dev.connected { 0.14 } else { 0.05 }) * alpha],
+                        [1.0, 1.0, 1.0, (if dev.connected { 0.36 } else { 0.14 }) * alpha],
+                        1.0,
+                    );
+                    draw.push_text_shadowed(
+                        ctx,
+                        &ctx.truncate_text(&dev.name, w - 140.0, FontWeight::Regular, 12.0, scale),
+                        x + 12.0,
+                        cy + 22.5,
+                        FontWeight::Regular,
+                        12.0,
+                        scale,
+                        [0.95, 0.97, 1.0, 0.95 * alpha],
+                    );
+                    let lbl = if dev.connected { "Откл." } else { "Подкл." };
+                    self.push_btn(
+                        ctx,
+                        draw,
+                        x + w - 110.0,
+                        cy + 4.0,
+                        100.0,
+                        28.0,
+                        lbl,
+                        alpha,
+                        dev.connected,
+                        scale,
+                        HitAction::Sys(SysCmd::ToggleBluetoothDevice {
+                            mac: dev.mac.clone(),
+                            currently_connected: dev.connected,
+                        }),
+                    );
+                }
+                cy += 42.0;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2212,6 +2715,21 @@ fn raw_or_keysym_to_wayfire_key(raw_code: u32, keysym: Keysym) -> Option<String>
         Keysym::period => Some("KEY_DOT".to_string()),
         _ => None,
     }
+}
+
+fn run_update_input(args: &[&str]) {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(4) {
+            candidates.push(anc.join("update-input.sh"));
+        }
+    }
+    candidates.push(crate::config::home_dir().join("wayfire-glass-shell/update-input.sh"));
+    let script = candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("update-input.sh"));
+    let _ = std::process::Command::new(script).args(args).spawn();
 }
 
 #[cfg(test)]

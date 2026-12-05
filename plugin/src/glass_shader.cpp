@@ -119,22 +119,32 @@ void main() {
     float bg_b = texture2D(u_bg_tex, clamp_bg_uv(v_bg_uv + base_offset_px * (1.0 + u_dispersion) * inv_copied)).b;
     vec3 bg_rgb = vec3(bg_r, bg_g, bg_b);
 
-    // Subtle natural vibrancy + achromatic neutral translucent glass tint (no blue cast).
+    // Subtle natural vibrancy + optical luminance cushion + neutral translucent tint.
     float luma = dot(bg_rgb, vec3(0.2126, 0.7152, 0.0722));
     bg_rgb = mix(vec3(luma), bg_rgb, u_saturation);
+    bg_rgb = bg_rgb * 0.94 + vec3(0.022);
     bg_rgb = mix(bg_rgb, u_tint_color.rgb, u_tint_color.a);
 
-    // Crisp 1px white Fresnel specular contour + soft directional rim bounce (macOS Tahoe / visionOS).
-    float rim_px = 1.05;
-    float sharp_edge = 1.0 - smoothstep(0.0, rim_px, dist_inside);
-    float rim_sheen = exp(-dist_inside / 3.2);
-    vec2 key_light = normalize(vec2(-0.48, -0.88));
-    float dir_light = 0.42 + 0.58 * max(0.0, dot(grad, key_light)) + 0.24 * max(0.0, dot(grad, -key_light));
-    float fresnel = (sharp_edge * 0.68 + rim_sheen * 0.32) * dir_light * u_fresnel_intensity;
+    // Overhead studio glass sheen tapering downward for layered Tahoe depth.
+    float vert_t = clamp(1.0 - (v_local_pos.y - u_glass_rect.y) / max(u_glass_rect.w, 1.0), 0.0, 1.0);
+    float surface_sheen = pow(vert_t, 2.2) * 0.042 * u_fresnel_intensity;
 
-    // Gentle optical edge sheen along curved bevel (pure white R=G=B).
-    float bevel_glow = lens_profile * 0.05 * u_fresnel_intensity;
-    vec3 glass_rgb = clamp(bg_rgb + vec3(fresnel + bevel_glow), 0.0, 1.0);
+    // Crisp 1px white Fresnel specular contour + directional key/bounce rim light + inner caustic.
+    float rim_px = 1.1;
+    float sharp_edge = 1.0 - smoothstep(0.0, rim_px, dist_inside);
+    float rim_sheen = exp(-dist_inside / 3.4);
+    float inner_shadow = smoothstep(0.0, bevel * 0.45, dist_inside) * (1.0 - smoothstep(bevel * 0.45, bevel, dist_inside));
+    vec2 key_light = normalize(vec2(-0.48, -0.88));
+    float dir_light = 0.44 + 0.58 * max(0.0, dot(grad, key_light)) + 0.26 * max(0.0, dot(grad, -key_light));
+    float fresnel = (sharp_edge * 0.72 + rim_sheen * 0.34) * dir_light * u_fresnel_intensity;
+
+    // Prismatic caustic sheen along curved bevel edge.
+    vec3 prism_caustic = vec3(
+        1.0 + u_dispersion * 0.16 * grad.x,
+        1.0,
+        1.0 - u_dispersion * 0.16 * grad.x
+    ) * (lens_profile * 0.065 * u_fresnel_intensity);
+    vec3 glass_rgb = clamp(bg_rgb + vec3(fresnel + surface_sheen - inner_shadow * 0.015) + prism_caustic, 0.0, 1.0);
 
     vec4 glass_premul = vec4(glass_rgb * glass_mask, glass_mask);
     gl_FragColor = fg + (1.0 - fg.a) * glass_premul;

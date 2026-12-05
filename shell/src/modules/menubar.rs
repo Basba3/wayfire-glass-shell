@@ -2,9 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::thread;
 
 use chrono::Local;
+use smithay_client_toolkit::reexports::calloop::channel as calloop_channel;
 
 use crate::anim::Spring;
 use crate::apps::AppRegistry;
@@ -27,10 +32,16 @@ pub const MENUBAR_RADIUS: f32 = 16.0;
 pub enum MenuAction {
     ToggleLauncher,
     ToggleSettings,
+    ToggleControlCenter,
+    ToggleGameMode,
+    MediaPlayPause,
+    MediaNext,
     ExitWidgetEditMode,
     SwitchWorkspace(i32, i32),
     ToggleExpo,
     ToggleGlass,
+    ToggleAudioMute,
+    StepAudioVolume(i32),
     TrayActivate { key: String, x: i32, y: i32 },
     TraySecondaryActivate { key: String, x: i32, y: i32 },
     TrayContextMenu {
@@ -56,17 +67,87 @@ struct MenuHitbox {
 enum HitTarget {
     Launcher,
     Settings,
+    WifiStatus,
+    MediaPill,
+    GameBadge,
     WidgetEditDone,
     Workspace(i32, i32),
     Expo,
     GlassToggle,
+    Volume,
     TrayItem(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioStatus {
+    pub percent: u8,
+    pub muted: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct BatteryStatus {
     pub percent: u8,
     pub charging: bool,
+}
+
+pub struct AudioWatcherHandle {
+    child_pid: AtomicI32,
+}
+
+impl AudioWatcherHandle {
+    pub fn shutdown(&self) {
+        let pid = self.child_pid.swap(-1, Ordering::SeqCst);
+        if pid > 0 {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+    }
+}
+
+pub fn start_audio_watcher() -> (std::sync::Arc<AudioWatcherHandle>, calloop_channel::Channel<AudioStatus>) {
+    let (tx, rx) = calloop_channel::channel::<AudioStatus>();
+    let handle = std::sync::Arc::new(AudioWatcherHandle {
+        child_pid: AtomicI32::new(-1),
+    });
+    let h_clone = std::sync::Arc::clone(&handle);
+    let _ = thread::Builder::new()
+        .name("wayfire-audio-watch".into())
+        .spawn(move || {
+            let Ok(mut child) = Command::new("pactl")
+                .arg("subscribe")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return;
+            };
+            h_clone.child_pid.store(child.id() as i32, Ordering::SeqCst);
+            if let Some(stdout) = child.stdout.take() {
+                let reader = BufReader::new(stdout);
+                let mut last_sent = read_system_audio();
+                if let Some(st) = last_sent {
+                    let _ = tx.send(st);
+                }
+                for line in reader.lines().map_while(Result::ok) {
+                    if !line.contains("sink") {
+                        continue;
+                    }
+                    if let Some(st) = read_system_audio() {
+                        if Some(st) != last_sent {
+                            last_sent = Some(st);
+                            if tx.send(st).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+    (handle, rx)
 }
 
 pub struct MenuBar {
@@ -80,12 +161,22 @@ pub struct MenuBar {
     pointer_y: f32,
     hovered: Option<HitTarget>,
     hover_anim: Spring,
+    ws_slide_spring: Spring,
+    ws_initialized: bool,
     hitboxes: Vec<MenuHitbox>,
     uploaded_tray_revs: HashMap<String, (u64, u32)>,
     battery: Option<BatteryStatus>,
+    audio: Option<AudioStatus>,
     clock_text: String,
     active_app_label: String,
     active_window_title: String,
+    wifi_ssid: String,
+    wifi_enabled: bool,
+    bt_connected: bool,
+    manual_game_mode: bool,
+    media_text: String,
+    media_playing: bool,
+    last_ipc_sig: (String, String, i32, i32, i32, i32, bool, bool, bool, bool),
 }
 
 impl MenuBar {
@@ -101,15 +192,93 @@ impl MenuBar {
             pointer_y: 0.0,
             hovered: None,
             hover_anim: Spring::snappy(0.0),
-            hitboxes: Vec::with_capacity(20),
+            ws_slide_spring: Spring::snappy(0.0),
+            ws_initialized: false,
+            hitboxes: Vec::with_capacity(24),
             uploaded_tray_revs: HashMap::new(),
             battery: None,
+            audio: read_system_audio(),
             clock_text: String::new(),
             active_app_label: "Desktop".to_string(),
             active_window_title: String::new(),
+            wifi_ssid: String::new(),
+            wifi_enabled: true,
+            bt_connected: false,
+            manual_game_mode: false,
+            media_text: String::new(),
+            media_playing: false,
+            last_ipc_sig: (
+                String::new(),
+                String::new(),
+                -1,
+                -1,
+                0,
+                0,
+                false,
+                false,
+                false,
+                false,
+            ),
         };
         bar.refresh_clock_and_battery();
         bar
+    }
+
+    pub fn set_sys_status(
+        &mut self,
+        wifi_enabled: bool,
+        wifi_ssid: &str,
+        bt_connected: bool,
+        media_text: &str,
+        media_playing: bool,
+    ) {
+        if self.wifi_enabled != wifi_enabled
+            || self.wifi_ssid != wifi_ssid
+            || self.bt_connected != bt_connected
+            || self.media_text != media_text
+            || self.media_playing != media_playing
+        {
+            self.wifi_enabled = wifi_enabled;
+            self.wifi_ssid = wifi_ssid.to_string();
+            self.bt_connected = bt_connected;
+            self.media_text = media_text.to_string();
+            self.media_playing = media_playing;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_manual_game_mode(&mut self, active: bool) {
+        if self.manual_game_mode != active {
+            self.manual_game_mode = active;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_audio_status(&mut self, status: AudioStatus) {
+        if self.audio != Some(status) {
+            self.audio = Some(status);
+            self.dirty = true;
+        }
+    }
+
+    pub fn step_audio_optimistic(&mut self, delta: i32) {
+        if let Some(mut st) = self.audio {
+            let next = (st.percent as i32 + delta).clamp(0, 100) as u8;
+            st.percent = next;
+            if delta > 0 {
+                st.muted = false;
+            }
+            self.audio = Some(st);
+            self.dirty = true;
+        }
+    }
+
+    pub fn toggle_mute_optimistic(&mut self) {
+        if let Some(mut st) = self.audio {
+            st.muted = !st.muted;
+            self.audio = Some(st);
+            self.dirty = true;
+        }
     }
 
     pub fn create_surface(&self, wayland: &mut WaylandAppState) {
@@ -184,9 +353,42 @@ impl MenuBar {
 
     pub fn retune_springs(&mut self, stiffness: f32, damping: f32) {
         self.hover_anim.retune(stiffness, damping);
+        self.ws_slide_spring.retune(stiffness * 1.1, damping * 0.95);
     }
 
     pub fn sync_wayfire_state(&mut self, state: &WayfireStateSnapshot, apps: &AppRegistry) {
+        let (ws_x, ws_y, ws_cols, ws_rows) = if let Some(out) = &state.focused_output {
+            let cols = out.workspace.grid_width.clamp(1, 8);
+            let rows = out.workspace.grid_height.clamp(1, 8);
+            let ws_idx = (out.workspace.y * cols + out.workspace.x) as f32;
+            if !self.ws_initialized {
+                self.ws_slide_spring.snap(ws_idx);
+                self.ws_initialized = true;
+            } else {
+                self.ws_slide_spring.set_target(ws_idx);
+            }
+            (out.workspace.x, out.workspace.y, cols, rows)
+        } else {
+            (-1, -1, 0, 0)
+        };
+
+        let next_sig = (
+            state.active_app_id.clone(),
+            state.active_title.clone(),
+            ws_x,
+            ws_y,
+            ws_cols,
+            ws_rows,
+            state.fullscreen_active,
+            state.game_active,
+            state.liquid_glass_available,
+            state.liquid_glass_enabled,
+        );
+        if next_sig == self.last_ipc_sig {
+            return;
+        }
+        self.last_ipc_sig = next_sig;
+
         let next_label = if state.active_app_id.is_empty() {
             "Finder / Desktop".to_string()
         } else if let Some(app) = apps.find_by_app_id(&state.active_app_id) {
@@ -201,10 +403,8 @@ impl MenuBar {
             state.active_title.clone()
         };
 
-        if self.active_app_label != next_label || self.active_window_title != next_title {
-            self.active_app_label = next_label;
-            self.active_window_title = next_title;
-        }
+        self.active_app_label = next_label;
+        self.active_window_title = next_title;
         self.dirty = true;
     }
 
@@ -292,25 +492,41 @@ impl MenuBar {
             };
         }
 
-        if button == 0x110 {
-            Some(hb.action.clone())
-        } else {
-            None
+        match button {
+            0x110 => Some(hb.action.clone()),
+            0x111 => match hb.id {
+                HitTarget::Settings | HitTarget::WifiStatus => Some(MenuAction::ToggleSettings),
+                HitTarget::MediaPill => Some(MenuAction::MediaNext),
+                _ => None,
+            },
+            _ => None,
         }
+    }
+
+    pub fn on_pointer_axis(&mut self, delta_y: f64) -> Option<MenuAction> {
+        if self.hovered == Some(HitTarget::Volume) {
+            let delta = if delta_y < 0.0 { 5 } else { -5 };
+            return Some(MenuAction::StepAudioVolume(delta));
+        }
+        None
     }
 
     pub fn tick(&mut self, dt_secs: f32) -> bool {
-        let animating = !self.hover_anim.is_settled();
-        if animating {
-            if self.hover_anim.step(dt_secs) {
-                self.dirty = true;
-            }
+        let mut animating = false;
+        if !self.hover_anim.is_settled() && self.hover_anim.step(dt_secs) {
+            animating = true;
+            self.dirty = true;
         }
-        self.dirty || !self.hover_anim.is_settled()
+        if !self.ws_slide_spring.is_settled() && self.ws_slide_spring.step(dt_secs) {
+            animating = true;
+            self.dirty = true;
+        }
+        let _ = animating;
+        self.dirty || self.needs_animation()
     }
 
     pub fn needs_animation(&self) -> bool {
-        !self.hover_anim.is_settled()
+        !self.hover_anim.is_settled() || !self.ws_slide_spring.is_settled()
     }
 
     pub fn build_draw_list(
@@ -343,7 +559,7 @@ impl MenuBar {
             6.0,
             [0.0, 0.0, 0.0, 0.22],
         );
-        draw.push_rounded_rect_bordered(
+        draw.push_rounded_rect_glass(
             0.0,
             0.0,
             w,
@@ -352,6 +568,7 @@ impl MenuBar {
             GLASS_FILL,
             GLASS_BORDER,
             1.0,
+            0.045,
         );
         // Crisp 1px top specular glaze rim
         draw.push_rounded_rect(
@@ -476,34 +693,39 @@ impl MenuBar {
         let pill_y = group_y + 2.5;
         let pill_h = group_h - 5.0;
 
+        // Smooth spring-sliding active workspace pill behind numbers
+        let active_slide = self.ws_slide_spring.value.clamp(0.0, (total_ws - 1).max(0) as f32);
+        let active_px = group_x + pad_x + active_slide * (pill_w + pill_gap);
+        draw.push_rounded_rect_glass(
+            active_px,
+            pill_y,
+            pill_w,
+            pill_h,
+            pill_h * 0.5,
+            GLASS_ACTIVE_CAPSULE,
+            [1.0, 1.0, 1.0, 0.30],
+            1.0,
+            0.06,
+        );
+
         for idx in 0..total_ws {
             let wx = idx % cols;
             let wy = idx / cols;
             let active = wx == ws.x && wy == ws.y;
             let hovered = self.hovered == Some(HitTarget::Workspace(wx, wy));
 
-            let bg = if active {
-                GLASS_ACTIVE_CAPSULE
-            } else if hovered {
-                GLASS_HOVER_CAPSULE
-            } else {
-                [0.0, 0.0, 0.0, 0.0]
-            };
-            let border = if active {
-                [1.0, 1.0, 1.0, 0.28]
-            } else {
-                [0.0, 0.0, 0.0, 0.0]
-            };
-            draw.push_rounded_rect_bordered(
-                ws_x,
-                pill_y,
-                pill_w,
-                pill_h,
-                pill_h * 0.5,
-                bg,
-                border,
-                1.0,
-            );
+            if !active && hovered {
+                draw.push_rounded_rect_bordered(
+                    ws_x,
+                    pill_y,
+                    pill_w,
+                    pill_h,
+                    pill_h * 0.5,
+                    GLASS_HOVER_CAPSULE,
+                    [0.0, 0.0, 0.0, 0.0],
+                    0.0,
+                );
+            }
 
             let label = format!("{}", idx + 1);
             let m = ctx.measure_text(&label, FontWeight::Semibold, 11.5, scale);
@@ -679,7 +901,7 @@ impl MenuBar {
             right_cursor = bat_x - 12.0;
         }
 
-        // Settings sliders pill button
+        // Control Center sliders pill button (Left-click: Control Center, Right-click: Settings)
         {
             let sw_btn = 26.0;
             let sx = right_cursor - sw_btn;
@@ -713,27 +935,170 @@ impl MenuBar {
                 y: 0.0,
                 w: sw_btn,
                 h,
-                action: MenuAction::ToggleSettings,
+                action: MenuAction::ToggleControlCenter,
                 tray_key: None,
             });
             right_cursor = sx - 8.0;
         }
 
+        // Compact Wi-Fi / Bluetooth status pill (opens Control Center)
+        {
+            let net_txt = if !self.wifi_enabled {
+                "Wi-Fi off".to_string()
+            } else if !self.wifi_ssid.is_empty() {
+                clip_chars(&self.wifi_ssid, 12)
+            } else {
+                "Net".to_string()
+            };
+            let nm = ctx.measure_text(&net_txt, FontWeight::Semibold, 11.0, scale);
+            let bt_extra = if self.bt_connected { 8.0 } else { 0.0 };
+            let nw = (22.0 + nm.width + bt_extra + 10.0).max(48.0);
+            let nx = right_cursor - nw;
+            let ny = 4.5;
+            let nh = h - 9.0;
+            let hovered = self.hovered == Some(HitTarget::WifiStatus);
+            draw.push_rounded_rect_bordered(
+                nx,
+                ny,
+                nw,
+                nh,
+                nh * 0.5,
+                if hovered {
+                    GLASS_ACTIVE_CAPSULE
+                } else {
+                    GLASS_FILL
+                },
+                GLASS_BORDER,
+                1.0,
+            );
+            let wx = nx + 11.5;
+            let wy = h * 0.5 + 3.5;
+            let w_col = if self.wifi_enabled {
+                [0.45, 0.85, 1.0, 0.96]
+            } else {
+                [1.0, 1.0, 1.0, 0.35]
+            };
+            draw.push_circle(wx, wy, 1.4, w_col);
+            draw.push_rounded_rect(wx - 3.0, wy - 3.2, 6.0, 1.4, 0.7, w_col);
+            draw.push_rounded_rect(wx - 5.0, wy - 6.0, 10.0, 1.4, 0.7, w_col);
+            draw.push_text_shadowed(
+                ctx,
+                &net_txt,
+                nx + 20.0,
+                baseline_main - 0.5,
+                FontWeight::Semibold,
+                11.0,
+                scale,
+                [1.0, 1.0, 1.0, if self.wifi_enabled { 0.92 } else { 0.56 }],
+            );
+            if self.bt_connected {
+                draw.push_circle(nx + nw - 8.5, h * 0.5, 2.5, [0.35, 0.68, 1.0, 0.95]);
+            }
+            self.hitboxes.push(MenuHitbox {
+                id: HitTarget::WifiStatus,
+                x: nx,
+                y: 0.0,
+                w: nw,
+                h,
+                action: MenuAction::ToggleControlCenter,
+                tray_key: None,
+            });
+            right_cursor = nx - 8.0;
+        }
+
+        // Interactive Audio Volume pill (Click = Mute, Wheel = +/- 5%)
+        if let Some(aud) = self.audio {
+            let vol_txt = if aud.muted {
+                "Muted".to_string()
+            } else {
+                format!("{}%", aud.percent)
+            };
+            let vm = ctx.measure_text(&vol_txt, FontWeight::Semibold, 11.5, scale);
+            let vw = (24.0 + vm.width + 12.0).max(52.0);
+            let vx = right_cursor - vw;
+            let vy = 4.5;
+            let vh = h - 9.0;
+            let hovered = self.hovered == Some(HitTarget::Volume);
+            let fill = if aud.muted {
+                [1.0, 0.36, 0.36, if hovered { 0.24 } else { 0.14 }]
+            } else if hovered {
+                GLASS_ACTIVE_CAPSULE
+            } else {
+                GLASS_FILL
+            };
+            let bdr = if aud.muted {
+                [1.0, 0.52, 0.52, 0.40]
+            } else {
+                GLASS_BORDER
+            };
+            draw.push_rounded_rect_bordered(vx, vy, vw, vh, vh * 0.5, fill, bdr, 1.0);
+
+            // Vector speaker cone + dynamic level bars
+            let sp_x = vx + 9.0;
+            let sp_y = h * 0.5;
+            let icon_col = if aud.muted {
+                [1.0, 0.62, 0.62, 0.96]
+            } else {
+                [1.0, 1.0, 1.0, 0.94]
+            };
+            draw.push_rounded_rect(sp_x, sp_y - 2.2, 2.8, 4.4, 0.7, icon_col);
+            draw.push_rounded_rect(sp_x + 2.4, sp_y - 3.8, 3.0, 7.6, 1.0, icon_col);
+            if aud.muted {
+                draw.push_rounded_rect(sp_x + 7.2, sp_y - 1.2, 3.8, 1.8, 0.6, [1.0, 0.48, 0.48, 0.95]);
+            } else {
+                if aud.percent > 5 {
+                    draw.push_rounded_rect(sp_x + 7.0, sp_y - 2.0, 1.6, 4.0, 0.8, icon_col);
+                }
+                if aud.percent > 35 {
+                    draw.push_rounded_rect(sp_x + 9.4, sp_y - 3.4, 1.6, 6.8, 0.8, icon_col);
+                }
+                if aud.percent > 70 {
+                    draw.push_rounded_rect(sp_x + 11.8, sp_y - 4.8, 1.6, 9.6, 0.8, icon_col);
+                }
+            }
+
+            draw.push_text_shadowed(
+                ctx,
+                &vol_txt,
+                vx + 24.5,
+                baseline_main - 0.5,
+                FontWeight::Semibold,
+                11.5,
+                scale,
+                [1.0, 1.0, 1.0, 0.94],
+            );
+            self.hitboxes.push(MenuHitbox {
+                id: HitTarget::Volume,
+                x: vx,
+                y: 0.0,
+                w: vw,
+                h,
+                action: MenuAction::ToggleAudioMute,
+                tray_key: None,
+            });
+            right_cursor = vx - 8.0;
+        }
+
         // Liquid Glass / Game bypass indicator pill
-        if state.fullscreen_active {
+        if state.fullscreen_active || state.game_active || self.manual_game_mode {
             let badge_label = "GAME";
             let bm = ctx.measure_text(badge_label, FontWeight::Semibold, 11.0, scale);
             let bw = bm.width + 20.0;
             let bx = right_cursor - bw;
             let by = 5.0;
             let bh = h - 10.0;
+            let hovered = self.hovered == Some(HitTarget::GameBadge);
             draw.push_rounded_rect_bordered(
                 bx,
                 by,
                 bw,
                 bh,
                 bh * 0.5,
-                [0.18, 0.82, 0.45, 0.25],
+                if hovered {
+                    [0.24, 0.88, 0.50, 0.36]
+                } else {
+                    [0.18, 0.82, 0.45, 0.25]
+                },
                 [0.45, 0.98, 0.65, 0.60],
                 1.0,
             );
@@ -748,6 +1113,15 @@ impl MenuBar {
                 scale,
                 [0.92, 1.0, 0.94, 0.98],
             );
+            self.hitboxes.push(MenuHitbox {
+                id: HitTarget::GameBadge,
+                x: bx,
+                y: 0.0,
+                w: bw,
+                h,
+                action: MenuAction::ToggleGameMode,
+                tray_key: None,
+            });
             right_cursor = bx - 10.0;
         } else if state.liquid_glass_available {
             let label = if state.liquid_glass_enabled {
@@ -893,6 +1267,73 @@ impl MenuBar {
             });
             tray_x -= 4.0;
         }
+
+        // 5. Compact Now Playing Media pill when MPRIS track active & space available
+        if !self.media_text.is_empty() {
+            let media_lbl = clip_chars(&self.media_text, 22);
+            let mm = ctx.measure_text(&media_lbl, FontWeight::Regular, 11.0, scale);
+            let mw = (24.0 + mm.width + 10.0).min(190.0);
+            if tray_x - mw >= center_limit + 6.0 {
+                let mx = tray_x - mw;
+                let my = 4.5;
+                let mh = h - 9.0;
+                let hovered = self.hovered == Some(HitTarget::MediaPill);
+                draw.push_rounded_rect_bordered(
+                    mx,
+                    my,
+                    mw,
+                    mh,
+                    mh * 0.5,
+                    if hovered {
+                        GLASS_ACTIVE_CAPSULE
+                    } else {
+                        GLASS_FILL
+                    },
+                    GLASS_BORDER,
+                    1.0,
+                );
+                let dot_col = if self.media_playing {
+                    [0.36, 0.92, 0.58, 0.96]
+                } else {
+                    [1.0, 1.0, 1.0, 0.48]
+                };
+                if self.media_playing {
+                    draw.push_circle(mx + 11.0, h * 0.5, 3.2, dot_col);
+                } else {
+                    draw.push_rounded_rect(mx + 8.5, h * 0.5 - 3.5, 2.0, 7.0, 0.7, dot_col);
+                    draw.push_rounded_rect(mx + 11.5, h * 0.5 - 3.5, 2.0, 7.0, 0.7, dot_col);
+                }
+                draw.push_text_shadowed(
+                    ctx,
+                    &media_lbl,
+                    mx + 19.0,
+                    baseline_main - 0.5,
+                    FontWeight::Regular,
+                    11.0,
+                    scale,
+                    [1.0, 1.0, 1.0, 0.92],
+                );
+                self.hitboxes.push(MenuHitbox {
+                    id: HitTarget::MediaPill,
+                    x: mx,
+                    y: 0.0,
+                    w: mw,
+                    h,
+                    action: MenuAction::MediaPlayPause,
+                    tray_key: None,
+                });
+            }
+        }
+    }
+}
+
+fn clip_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
     }
 }
 
@@ -921,4 +1362,23 @@ fn read_system_battery() -> Option<BatteryStatus> {
         return Some(BatteryStatus { percent, charging });
     }
     None
+}
+
+pub fn read_system_audio() -> Option<AudioStatus> {
+    let out = Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let muted = text.contains("[MUTED]");
+    let num_str = text
+        .split_whitespace()
+        .find_map(|tok| tok.parse::<f32>().ok())?;
+    let percent = (num_str * 100.0).round().clamp(0.0, 150.0) as u8;
+    Some(AudioStatus { percent, muted })
 }

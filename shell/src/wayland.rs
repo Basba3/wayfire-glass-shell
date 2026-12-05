@@ -37,6 +37,7 @@ pub enum SurfaceRole {
     Dock,
     Launcher,
     TrayMenu,
+    ControlCenter,
     Wallpaper,
     Settings,
     Widget(u32),

@@ -327,6 +327,16 @@ fn build_theme_chain(start_theme: &str) -> Vec<ParsedTheme> {
         }
     }
 
+    // Extra system icon theme fallbacks after hicolor so original icons still resolve
+    // cleanly if the user's primary theme omits system or third-party app icons.
+    for fallback in ["breeze", "Papirus", "Adwaita"] {
+        if !visited.contains(fallback) && visited.insert(fallback.to_string()) {
+            if let Some(parsed) = parse_theme(fallback) {
+                result.push(parsed);
+            }
+        }
+    }
+
     result
 }
 
@@ -752,7 +762,7 @@ fn load_png_premultiplied(path: &Path, target_px: u32) -> Option<IconBitmap> {
                 premul.extend_from_slice(&[g, g, g, 255]);
             }
         }
-        png::ColorType::Indexed => return None,
+        png::ColorType::Indexed => return load_image_fallback(path, target_px),
     }
 
     if src_w == target_px && src_h == target_px {
@@ -763,6 +773,33 @@ fn load_png_premultiplied(path: &Path, target_px: u32) -> Option<IconBitmap> {
         });
     }
 
+    Some(resample_bilinear_premul(
+        &premul, src_w, src_h, target_px, target_px,
+    ))
+}
+
+fn load_image_fallback(path: &Path, target_px: u32) -> Option<IconBitmap> {
+    let img = image::open(path).ok()?.into_rgba8();
+    let (src_w, src_h) = img.dimensions();
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let raw = img.into_raw();
+    let mut premul = Vec::with_capacity(raw.len());
+    for px in raw.chunks_exact(4) {
+        let a = px[3] as f32 / 255.0;
+        premul.push((px[0] as f32 * a + 0.5) as u8);
+        premul.push((px[1] as f32 * a + 0.5) as u8);
+        premul.push((px[2] as f32 * a + 0.5) as u8);
+        premul.push(px[3]);
+    }
+    if src_w == target_px && src_h == target_px {
+        return Some(IconBitmap {
+            width: target_px,
+            height: target_px,
+            rgba: premul,
+        });
+    }
     Some(resample_bilinear_premul(
         &premul, src_w, src_h, target_px, target_px,
     ))
@@ -853,15 +890,28 @@ fn fallback_monogram_icon(label: &str, size: u32) -> IconBitmap {
 
     for y in 0..size {
         for x in 0..size {
-            let px = (x as f32 + 0.5 - half).abs() - box_half;
-            let py = (y as f32 + 0.5 - half).abs() - box_half;
+            let fx = x as f32 + 0.5 - half;
+            let fy = y as f32 + 0.5 - half;
+            let px = fx.abs() - box_half;
+            let py = fy.abs() - box_half;
             let dist = (px.max(0.0).hypot(py.max(0.0))) + px.max(py).min(0.0) - radius;
             let alpha = (0.75 - dist).clamp(0.0, 1.0);
             let shade = 1.0 - (y as f32 / size as f32) * 0.25;
+
+            // Crisp translucent inner diamond emblem & rim so missing icons still look sleek
+            let diamond_dist = (fx.abs() + fy.abs()) - size as f32 * 0.22;
+            let emblem = (0.75 - diamond_dist).clamp(0.0, 1.0) * 0.72;
+            let rim = (1.0 - (dist + 0.9).abs().clamp(0.0, 1.0)) * 0.42;
+            let boost = (emblem + rim).min(0.90);
+
+            let cr = (r * shade * (1.0 - boost) + 255.0 * boost) * alpha;
+            let cg = (g * shade * (1.0 - boost) + 255.0 * boost) * alpha;
+            let cb = (b * shade * (1.0 - boost) + 255.0 * boost) * alpha;
+
             let idx = ((y * size + x) * 4) as usize;
-            rgba[idx] = (r * shade * alpha).clamp(0.0, 255.0) as u8;
-            rgba[idx + 1] = (g * shade * alpha).clamp(0.0, 255.0) as u8;
-            rgba[idx + 2] = (b * shade * alpha).clamp(0.0, 255.0) as u8;
+            rgba[idx] = cr.clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = cg.clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = cb.clamp(0.0, 255.0) as u8;
             rgba[idx + 3] = (255.0 * alpha).clamp(0.0, 255.0) as u8;
         }
     }
@@ -870,5 +920,26 @@ fn fallback_monogram_icon(label: &str, size: u32) -> IconBitmap {
         width: size,
         height: size,
         rgba,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_breeze_and_indexed_png_icons() {
+        let mut reg = AppRegistry::load();
+        let net = reg.resolve_icon_path("preferences-system-network", 34);
+        assert!(net.is_some(), "Expected preferences-system-network icon to resolve");
+        let path = net.unwrap();
+        let bmp = load_icon_from_path(&path, 34);
+        assert!(bmp.is_some(), "Expected icon {} to rasterize cleanly", path.display());
+
+        let indexed = Path::new("/usr/share/pixmaps/archlinux-logo.png");
+        if indexed.is_file() {
+            let png_bmp = load_icon_from_path(indexed, 48);
+            assert!(png_bmp.is_some(), "Expected indexed PNG icon to decode cleanly");
+        }
     }
 }

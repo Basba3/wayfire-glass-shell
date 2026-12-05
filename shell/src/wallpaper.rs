@@ -224,6 +224,7 @@ pub struct WallpaperPicker {
     pub selected: usize,
     scroll_px: f32,
     hovered_pos: Option<(f64, f64)>,
+    hovered_hit_idx: Option<usize>,
     hits: Vec<HitZone>,
     preview_path: Option<PathBuf>,
     preview_tex: Option<std::sync::Arc<IconTexture>>,
@@ -258,6 +259,7 @@ impl WallpaperPicker {
             selected: 0,
             scroll_px: 0.0,
             hovered_pos: None,
+            hovered_hit_idx: None,
             hits: Vec::new(),
             preview_path: None,
             preview_tex: None,
@@ -485,12 +487,23 @@ impl WallpaperPicker {
 
     pub fn on_pointer_motion(&mut self, x: f64, y: f64) {
         self.hovered_pos = Some((x, y));
-        self.dirty = true;
+        let px = x as f32;
+        let py = y as f32;
+        let next_hit = self
+            .hits
+            .iter()
+            .rposition(|h| px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h);
+        if next_hit != self.hovered_hit_idx {
+            self.hovered_hit_idx = next_hit;
+            self.dirty = true;
+        }
     }
 
     pub fn on_pointer_leave(&mut self) {
         self.hovered_pos = None;
-        self.dirty = true;
+        if self.hovered_hit_idx.take().is_some() {
+            self.dirty = true;
+        }
     }
 
     pub fn on_pointer_axis(&mut self, delta_y: f64) {
@@ -652,7 +665,7 @@ impl WallpaperPicker {
         let y = MARGIN + (base_h - h) * 0.5;
 
         draw.push_soft_shadow(x + 2.0, y + 6.0, w - 4.0, h - 2.0, CARD_RADIUS, 14.0, [0.0, 0.0, 0.0, 0.28 * alpha]);
-        draw.push_rounded_rect_bordered(
+        draw.push_rounded_rect_glass(
             x,
             y,
             w,
@@ -661,6 +674,7 @@ impl WallpaperPicker {
             [GLASS_PANEL_FILL[0], GLASS_PANEL_FILL[1], GLASS_PANEL_FILL[2], GLASS_PANEL_FILL[3] * alpha],
             [GLASS_BORDER[0], GLASS_BORDER[1], GLASS_BORDER[2], GLASS_BORDER[3] * alpha],
             1.1,
+            0.055 * alpha,
         );
 
         // Header bar
