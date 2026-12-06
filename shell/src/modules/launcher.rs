@@ -473,16 +473,13 @@ impl Launcher {
         }
 
         let scale = self.scale as f32;
-        let t = self.reveal_spring.value.clamp(0.0, 1.08);
         let alpha = self.reveal_spring.value.clamp(0.0, 1.0);
-        let zoom = 0.94 + 0.06 * t;
 
-        let base_w = self.width as f32 - CARD_MARGIN * 2.0;
-        let base_h = self.height as f32 - CARD_MARGIN * 2.0;
-        let card_w = base_w * zoom;
-        let card_h = base_h * zoom;
-        let card_x = (self.width as f32 - card_w) * 0.5;
-        let card_y = (self.height as f32 - card_h) * 0.5;
+        // Align 1:1 with libliquid-glass custom GlassRegion so there is strictly one crisp frame
+        let card_x = CARD_MARGIN;
+        let card_y = CARD_MARGIN;
+        let card_w = self.width as f32 - CARD_MARGIN * 2.0;
+        let card_h = self.height as f32 - CARD_MARGIN * 2.0;
 
         // Deep soft Apple-style spotlight drop shadow
         draw.push_soft_shadow(
@@ -495,27 +492,17 @@ impl Launcher {
             [0.0, 0.0, 0.0, 0.42 * alpha],
         );
 
-        // Neutral transparent Liquid Glass card (refraction underneath from libliquid-glass.so)
+        // Smoked neutral glass backdrop so libliquid-glass rim remains the single optical border
         draw.push_rounded_rect_glass(
             card_x,
             card_y,
             card_w,
             card_h,
             CARD_RADIUS,
-            [1.0, 1.0, 1.0, 0.06 * alpha],
-            [1.0, 1.0, 1.0, 0.24 * alpha],
-            1.1,
-            0.055 * alpha,
-        );
-
-        // Top specular rim accent
-        draw.push_rounded_rect(
-            card_x + CARD_RADIUS * 0.7,
-            card_y + 1.5,
-            (card_w - CARD_RADIUS * 1.4).max(1.0),
-            1.0,
-            0.5,
-            [1.0, 1.0, 1.0, 0.28 * alpha],
+            [0.04, 0.06, 0.10, 0.36 * alpha],
+            [1.0, 1.0, 1.0, 0.08 * alpha],
+            0.8,
+            0.03 * alpha,
         );
 
         // Search icon ring inside search bar

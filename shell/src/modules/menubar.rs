@@ -14,10 +14,7 @@ use smithay_client_toolkit::reexports::calloop::channel as calloop_channel;
 use crate::anim::Spring;
 use crate::apps::AppRegistry;
 use crate::ipc::{GlassRegion, WayfireIpc, WayfireStateSnapshot};
-use crate::render::{
-    DrawList, FontWeight, RenderContext, GLASS_ACTIVE_CAPSULE, GLASS_BORDER, GLASS_FILL,
-    GLASS_HOVER_CAPSULE,
-};
+use crate::render::{DrawList, FontWeight, RenderContext, GLASS_ACTIVE_CAPSULE, GLASS_HOVER_CAPSULE};
 use crate::tray::TrayItemSnapshot;
 use crate::wayland::{SurfaceRole, WaylandAppState};
 use smithay_client_toolkit::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer};
@@ -167,7 +164,8 @@ pub struct MenuBar {
     uploaded_tray_revs: HashMap<String, (u64, u32)>,
     battery: Option<BatteryStatus>,
     audio: Option<AudioStatus>,
-    clock_text: String,
+    clock_date_text: String,
+    clock_time_text: String,
     active_app_label: String,
     active_window_title: String,
     wifi_ssid: String,
@@ -176,7 +174,8 @@ pub struct MenuBar {
     manual_game_mode: bool,
     media_text: String,
     media_playing: bool,
-    last_ipc_sig: (String, String, i32, i32, i32, i32, bool, bool, bool, bool),
+    occupied_ws_mask: u16,
+    last_ipc_sig: (String, String, i32, i32, i32, i32, u16, bool, bool, bool, bool),
 }
 
 impl MenuBar {
@@ -198,7 +197,8 @@ impl MenuBar {
             uploaded_tray_revs: HashMap::new(),
             battery: None,
             audio: read_system_audio(),
-            clock_text: String::new(),
+            clock_date_text: String::new(),
+            clock_time_text: String::new(),
             active_app_label: "Desktop".to_string(),
             active_window_title: String::new(),
             wifi_ssid: String::new(),
@@ -207,11 +207,13 @@ impl MenuBar {
             manual_game_mode: false,
             media_text: String::new(),
             media_playing: false,
+            occupied_ws_mask: 0,
             last_ipc_sig: (
                 String::new(),
                 String::new(),
                 -1,
                 -1,
+                0,
                 0,
                 0,
                 false,
@@ -357,7 +359,7 @@ impl MenuBar {
     }
 
     pub fn sync_wayfire_state(&mut self, state: &WayfireStateSnapshot, apps: &AppRegistry) {
-        let (ws_x, ws_y, ws_cols, ws_rows) = if let Some(out) = &state.focused_output {
+        let (ws_x, ws_y, ws_cols, ws_rows, occ_mask) = if let Some(out) = &state.focused_output {
             let cols = out.workspace.grid_width.clamp(1, 8);
             let rows = out.workspace.grid_height.clamp(1, 8);
             let ws_idx = (out.workspace.y * cols + out.workspace.x) as f32;
@@ -367,9 +369,30 @@ impl MenuBar {
             } else {
                 self.ws_slide_spring.set_target(ws_idx);
             }
-            (out.workspace.x, out.workspace.y, cols, rows)
+            let ow = out.geometry.width.max(1.0);
+            let oh = out.geometry.height.max(1.0);
+            let oid = out.id as i64;
+            let mut mask = 0u16;
+            for w in &state.windows {
+                if !w.mapped || w.minimized || (w.output_id >= 0 && w.output_id != oid) {
+                    continue;
+                }
+                let cx = w.geometry.x + w.geometry.width * 0.5;
+                let cy = w.geometry.y + w.geometry.height * 0.5;
+                let rx = (cx / ow).floor() as i32;
+                let ry = (cy / oh).floor() as i32;
+                let wx = out.workspace.x + rx;
+                let wy = out.workspace.y + ry;
+                if wx >= 0 && wx < cols && wy >= 0 && wy < rows {
+                    let bit = (wy * cols + wx) as u32;
+                    if bit < 16 {
+                        mask |= 1u16 << bit;
+                    }
+                }
+            }
+            (out.workspace.x, out.workspace.y, cols, rows, mask)
         } else {
-            (-1, -1, 0, 0)
+            (-1, -1, 0, 0, 0u16)
         };
 
         let next_sig = (
@@ -379,6 +402,7 @@ impl MenuBar {
             ws_y,
             ws_cols,
             ws_rows,
+            occ_mask,
             state.fullscreen_active,
             state.game_active,
             state.liquid_glass_available,
@@ -388,9 +412,10 @@ impl MenuBar {
             return;
         }
         self.last_ipc_sig = next_sig;
+        self.occupied_ws_mask = occ_mask;
 
         let next_label = if state.active_app_id.is_empty() {
-            "Finder / Desktop".to_string()
+            "Desktop".to_string()
         } else if let Some(app) = apps.find_by_app_id(&state.active_app_id) {
             app.name.clone()
         } else {
@@ -410,14 +435,17 @@ impl MenuBar {
 
     pub fn refresh_clock_and_battery(&mut self) -> bool {
         let now = Local::now();
-        let next_clock = now.format("%a %d %b  %H:%M").to_string();
+        let next_date = now.format("%a %d %b").to_string();
+        let next_time = now.format("%H:%M").to_string();
         let next_battery = read_system_battery();
 
-        let changed = self.clock_text != next_clock
+        let changed = self.clock_date_text != next_date
+            || self.clock_time_text != next_time
             || self.battery.as_ref().map(|b| (b.percent, b.charging))
                 != next_battery.as_ref().map(|b| (b.percent, b.charging));
 
-        self.clock_text = next_clock;
+        self.clock_date_text = next_date;
+        self.clock_time_text = next_time;
         self.battery = next_battery;
         if changed {
             self.dirty = true;
@@ -547,114 +575,40 @@ impl MenuBar {
         let w = self.width as f32;
         let h = self.height as f32;
         let scale = self.scale as f32;
-        let baseline_main = (h * 0.67).round();
+        let radius = MENUBAR_RADIUS.min(h * 0.5);
+        let baseline_main = (h * 0.66).round();
 
-        // Neutral transparent glass pill (libliquid-glass.so refracts background below)
+        // Smoked dark Liquid Glass bar: preserves backdrop refraction while keeping crisp contrast on light windows
         draw.push_soft_shadow(
-            1.0,
             2.0,
-            w - 2.0,
+            2.0,
+            w - 4.0,
             h - 1.0,
-            MENUBAR_RADIUS,
+            radius,
             6.0,
-            [0.0, 0.0, 0.0, 0.22],
+            [0.0, 0.0, 0.0, 0.24],
         );
         draw.push_rounded_rect_glass(
             0.0,
             0.0,
             w,
             h,
-            MENUBAR_RADIUS,
-            GLASS_FILL,
-            GLASS_BORDER,
+            radius,
+            [0.05, 0.07, 0.11, 0.42],
+            [1.0, 1.0, 1.0, 0.16],
             1.0,
-            0.045,
+            0.04,
         );
-        // Crisp 1px top specular glaze rim
         draw.push_rounded_rect(
-            MENUBAR_RADIUS * 0.5,
+            radius,
             1.0,
-            (w - MENUBAR_RADIUS).max(1.0),
+            (w - radius * 2.0).max(1.0),
             1.0,
             0.5,
-            [1.0, 1.0, 1.0, 0.26],
+            [1.0, 1.0, 1.0, 0.16],
         );
 
-        // 1. Left: Launcher crystal emblem pill + active app name + truncated title
-        let launcher_x = 10.0;
-        let launcher_y = 3.0;
-        let launcher_w = 32.0;
-        let launcher_h = h - 6.0;
-        let launcher_hovered = self.hovered == Some(HitTarget::Launcher);
-        let launcher_fill = if launcher_hovered {
-            [1.0, 1.0, 1.0, 0.16 * self.hover_anim.value.max(0.5)]
-        } else {
-            GLASS_FILL
-        };
-        draw.push_rounded_rect_bordered(
-            launcher_x,
-            launcher_y,
-            launcher_w,
-            launcher_h,
-            8.0,
-            launcher_fill,
-            GLASS_BORDER,
-            1.0,
-        );
-        // Minimalist neutral glass prism icon inside emblem pill
-        let cx = launcher_x + launcher_w * 0.5;
-        let cy = launcher_y + launcher_h * 0.5;
-        draw.push_rounded_rect(cx - 5.5, cy - 5.5, 6.5, 6.5, 2.0, [1.0, 1.0, 1.0, 0.94]);
-        draw.push_rounded_rect(cx - 1.0, cy - 1.0, 6.5, 6.5, 2.0, [1.0, 1.0, 1.0, 0.62]);
-        self.hitboxes.push(MenuHitbox {
-            id: HitTarget::Launcher,
-            x: launcher_x,
-            y: 0.0,
-            w: launcher_w + 4.0,
-            h,
-            action: MenuAction::ToggleLauncher,
-            tray_key: None,
-        });
-
-        let mut left_cursor = launcher_x + launcher_w + 12.0;
-        let app_adv = draw.push_text_shadowed(
-            ctx,
-            &self.active_app_label,
-            left_cursor,
-            baseline_main,
-            FontWeight::Semibold,
-            13.5,
-            scale,
-            [1.0, 1.0, 1.0, 0.98],
-        );
-        left_cursor += app_adv + 12.0;
-
-        // Reserve center + right zones cleanly
-        let center_reserve_left = (w * 0.5) - 125.0;
-        let max_title_w = (center_reserve_left - left_cursor - 14.0).max(0.0);
-        if !self.active_window_title.is_empty() && max_title_w > 48.0 {
-            let title = ctx.truncate_text(
-                &self.active_window_title,
-                max_title_w,
-                FontWeight::Regular,
-                12.5,
-                scale,
-            );
-            if !title.is_empty() {
-                draw.push_text_shadowed(
-                    ctx,
-                    &title,
-                    left_cursor,
-                    baseline_main,
-                    FontWeight::Regular,
-                    12.5,
-                    scale,
-                    [1.0, 1.0, 1.0, 0.74],
-                );
-            }
-        }
-
-        // 2. Center: Workspace Spaces capsule (1..N) + Mission Control (Expo) button
+        // Compute Center Workspace Capsule metrics FIRST so Left & Right stay strictly non-overlapping
         let ws = state
             .focused_output
             .as_ref()
@@ -670,42 +624,131 @@ impl MenuBar {
         let total_ws = (cols * rows).min(8);
 
         let pill_w = 24.0;
-        let pill_gap = 3.0;
-        let expo_w = 26.0;
-        let pad_x = 5.0;
-        let group_w = pad_x * 2.0 + total_ws as f32 * pill_w + total_ws as f32 * pill_gap + expo_w;
+        let pill_gap = 2.0;
+        let expo_w = 24.0;
+        let pad_x = 4.0;
+        let div_extra = 7.0;
+        let group_w = pad_x * 2.0
+            + total_ws as f32 * pill_w
+            + (total_ws - 1).max(0) as f32 * pill_gap
+            + div_extra
+            + expo_w;
         let group_x = ((w - group_w) * 0.5).round();
         let group_y = 3.0;
-        let group_h = h - 6.0;
+        let group_h = (h - 6.0).max(18.0);
+        let right_min_x = group_x + group_w + 16.0;
 
+        // 1. Left Zone: Minimalist Crystal Launcher mark + App Name + Muted Window Title
+        let launcher_x = 8.0;
+        let launcher_y = 3.0;
+        let launcher_w = 28.0;
+        let launcher_h = (h - 6.0).max(18.0);
+        if self.hovered == Some(HitTarget::Launcher) {
+            draw.push_rounded_rect_bordered(
+                launcher_x,
+                launcher_y,
+                launcher_w,
+                launcher_h,
+                launcher_h * 0.5,
+                [1.0, 1.0, 1.0, 0.18],
+                [1.0, 1.0, 1.0, 0.24],
+                1.0,
+            );
+        }
+        // Clean layered prism bars glyph (no boxy frame)
+        let lcx = launcher_x + launcher_w * 0.5;
+        let lcy = h * 0.5;
+        draw.push_rounded_rect(lcx - 5.5, lcy - 5.0, 11.0, 2.2, 1.1, [0.56, 0.84, 1.0, 0.96]);
+        draw.push_rounded_rect(lcx - 7.0, lcy - 1.1, 14.0, 2.2, 1.1, [1.0, 1.0, 1.0, 0.95]);
+        draw.push_rounded_rect(lcx - 4.0, lcy + 2.8, 8.0, 2.2, 1.1, [1.0, 1.0, 1.0, 0.72]);
+        self.hitboxes.push(MenuHitbox {
+            id: HitTarget::Launcher,
+            x: launcher_x,
+            y: 0.0,
+            w: launcher_w + 2.0,
+            h,
+            action: MenuAction::ToggleLauncher,
+            tray_key: None,
+        });
+
+        let sep_x = launcher_x + launcher_w + 5.0;
+        draw.push_rounded_rect(sep_x, (h - 11.0) * 0.5, 1.0, 11.0, 0.5, [1.0, 1.0, 1.0, 0.18]);
+
+        let mut left_cursor = sep_x + 9.0;
+        let max_app_w = (group_x - left_cursor - 18.0).clamp(40.0, 200.0);
+        let app_txt = ctx.truncate_text(&self.active_app_label, max_app_w, FontWeight::Semibold, 12.5, scale);
+        let app_adv = draw.push_text_shadowed(
+            ctx,
+            &app_txt,
+            left_cursor,
+            baseline_main - 0.5,
+            FontWeight::Semibold,
+            12.5,
+            scale,
+            [1.0, 1.0, 1.0, 0.98],
+        );
+        left_cursor += app_adv + 8.0;
+
+        let max_title_w = (group_x - left_cursor - 24.0).clamp(0.0, 240.0);
+        if !self.active_window_title.is_empty() && max_title_w > 54.0 {
+            draw.push_circle(left_cursor, h * 0.5, 1.5, [1.0, 1.0, 1.0, 0.42]);
+            left_cursor += 9.0;
+            let title = ctx.truncate_text(
+                &self.active_window_title,
+                max_title_w,
+                FontWeight::Regular,
+                12.0,
+                scale,
+            );
+            if !title.is_empty() {
+                draw.push_text_shadowed(
+                    ctx,
+                    &title,
+                    left_cursor,
+                    baseline_main - 0.5,
+                    FontWeight::Regular,
+                    12.0,
+                    scale,
+                    [0.86, 0.90, 0.96, 0.74],
+                );
+            }
+        }
+
+        // 2. Center Zone: Clean Dark-Glass Spaces Capsule (1..N + occupied dots + 2x2 Expo)
         draw.push_rounded_rect_bordered(
             group_x,
             group_y,
             group_w,
             group_h,
             group_h * 0.5,
-            GLASS_FILL,
-            GLASS_BORDER,
+            [0.0, 0.0, 0.0, 0.24],
+            [1.0, 1.0, 1.0, 0.13],
             1.0,
         );
 
         let mut ws_x = group_x + pad_x;
         let pill_y = group_y + 2.5;
-        let pill_h = group_h - 5.0;
+        let pill_h = (group_h - 5.0).max(14.0);
 
-        // Smooth spring-sliding active workspace pill behind numbers
         let active_slide = self.ws_slide_spring.value.clamp(0.0, (total_ws - 1).max(0) as f32);
         let active_px = group_x + pad_x + active_slide * (pill_w + pill_gap);
-        draw.push_rounded_rect_glass(
+        draw.push_rounded_rect_bordered(
             active_px,
             pill_y,
             pill_w,
             pill_h,
             pill_h * 0.5,
-            GLASS_ACTIVE_CAPSULE,
-            [1.0, 1.0, 1.0, 0.30],
+            [0.34, 0.64, 1.0, 0.34],
+            [0.58, 0.84, 1.0, 0.46],
             1.0,
-            0.06,
+        );
+        draw.push_rounded_rect(
+            active_px + 6.0,
+            pill_y + pill_h - 2.0,
+            pill_w - 12.0,
+            1.8,
+            0.9,
+            [0.60, 0.88, 1.0, 0.95],
         );
 
         for idx in 0..total_ws {
@@ -713,17 +756,16 @@ impl MenuBar {
             let wy = idx / cols;
             let active = wx == ws.x && wy == ws.y;
             let hovered = self.hovered == Some(HitTarget::Workspace(wx, wy));
+            let occupied = (idx as u32) < 16 && (self.occupied_ws_mask & (1u16 << idx as u32)) != 0;
 
             if !active && hovered {
-                draw.push_rounded_rect_bordered(
+                draw.push_rounded_rect(
                     ws_x,
                     pill_y,
                     pill_w,
                     pill_h,
                     pill_h * 0.5,
                     GLASS_HOVER_CAPSULE,
-                    [0.0, 0.0, 0.0, 0.0],
-                    0.0,
                 );
             }
 
@@ -732,19 +774,24 @@ impl MenuBar {
             let tx = ws_x + (pill_w - m.width) * 0.5;
             let text_col = if active {
                 [1.0, 1.0, 1.0, 0.99]
+            } else if occupied {
+                [0.92, 0.95, 1.0, 0.88]
             } else {
-                [1.0, 1.0, 1.0, 0.74]
+                [0.82, 0.86, 0.92, 0.60]
             };
             draw.push_text_shadowed(
                 ctx,
                 &label,
                 tx,
-                baseline_main - 0.5,
+                baseline_main - 0.8,
                 FontWeight::Semibold,
                 11.5,
                 scale,
                 text_col,
             );
+            if !active && occupied {
+                draw.push_circle(ws_x + pill_w * 0.5, pill_y + pill_h - 1.5, 1.3, [0.55, 0.84, 1.0, 0.85]);
+            }
 
             self.hitboxes.push(MenuHitbox {
                 id: HitTarget::Workspace(wx, wy),
@@ -759,9 +806,12 @@ impl MenuBar {
             ws_x += pill_w + pill_gap;
         }
 
-        // Mission Control (Expo) button on right side of center capsule
-        let expo_hovered = self.hovered == Some(HitTarget::Expo);
-        if expo_hovered {
+        // Hairline divider before Expo button
+        draw.push_rounded_rect(ws_x + 1.5, (h - 10.0) * 0.5, 1.0, 10.0, 0.5, [1.0, 1.0, 1.0, 0.16]);
+        ws_x += div_extra - pill_gap;
+
+        // Clean 2x2 Mission Control (Expo) icon
+        if self.hovered == Some(HitTarget::Expo) {
             draw.push_rounded_rect(
                 ws_x,
                 pill_y,
@@ -771,12 +821,12 @@ impl MenuBar {
                 GLASS_ACTIVE_CAPSULE,
             );
         }
-        // 3 miniature window rectangles representing Mission Control
         let ex = ws_x + expo_w * 0.5;
-        let ey = pill_y + pill_h * 0.5;
-        draw.push_rounded_rect(ex - 6.0, ey - 4.5, 5.0, 4.0, 1.0, [1.0, 1.0, 1.0, 0.88]);
-        draw.push_rounded_rect(ex + 1.0, ey - 4.5, 5.0, 4.0, 1.0, [1.0, 1.0, 1.0, 0.72]);
-        draw.push_rounded_rect(ex - 3.0, ey + 1.0, 6.0, 3.8, 1.0, [1.0, 1.0, 1.0, 0.80]);
+        let ey = h * 0.5;
+        draw.push_rounded_rect(ex - 4.5, ey - 4.5, 3.8, 3.8, 1.0, [1.0, 1.0, 1.0, 0.90]);
+        draw.push_rounded_rect(ex + 0.7, ey - 4.5, 3.8, 3.8, 1.0, [0.56, 0.84, 1.0, 0.88]);
+        draw.push_rounded_rect(ex - 4.5, ey + 0.7, 3.8, 3.8, 1.0, [1.0, 1.0, 1.0, 0.70]);
+        draw.push_rounded_rect(ex + 0.7, ey + 0.7, 3.8, 3.8, 1.0, [1.0, 1.0, 1.0, 0.90]);
         self.hitboxes.push(MenuHitbox {
             id: HitTarget::Expo,
             x: ws_x,
@@ -791,7 +841,7 @@ impl MenuBar {
             let done_label = "Готово (виджеты)";
             let dm = ctx.measure_text(done_label, FontWeight::Semibold, 11.0, scale);
             let dw = dm.width + 20.0;
-            let dx = ws_x + expo_w + 18.0;
+            let dx = group_x + group_w + 10.0;
             let dh = (h - 8.0).max(18.0);
             let dy = (h - dh) * 0.5;
             let hov = self.hovered == Some(HitTarget::WidgetEditDone);
@@ -801,8 +851,8 @@ impl MenuBar {
                 dw,
                 dh,
                 dh * 0.5,
-                [1.0, 1.0, 1.0, if hov { 0.28 } else { 0.20 }],
-                [1.0, 1.0, 1.0, 0.45],
+                [0.24, 0.58, 0.96, if hov { 0.42 } else { 0.28 }],
+                [0.52, 0.82, 1.0, 0.55],
                 1.0,
             );
             draw.push_text_shadowed(
@@ -826,359 +876,371 @@ impl MenuBar {
             });
         }
 
-        // 3. Right: Clock -> Battery -> Liquid Glass / Game Mode status
-        let mut right_cursor = w - 14.0;
+        // 3. Right Zone: Unified System Cluster (Clock + Battery + Sliders + Wi-Fi + Volume)
+        // Layout computes exact cluster width first to draw one single clean capsule backdrop.
+        let time_m = ctx.measure_text(&self.clock_time_text, FontWeight::Semibold, 12.5, scale);
+        let date_m = ctx.measure_text(&self.clock_date_text, FontWeight::Regular, 11.5, scale);
+        let clock_seg = time_m.width + 7.0 + date_m.width + 20.0;
 
-        let clock_m = ctx.measure_text(&self.clock_text, FontWeight::Semibold, 13.0, scale);
-        right_cursor -= clock_m.width;
+        let bat_seg = self.battery.as_ref().map_or(0.0, |b| {
+            let pm = ctx.measure_text(&format!("{}%", b.percent), FontWeight::Semibold, 11.5, scale);
+            pm.width + 6.0 + 19.0 + 10.0
+        });
+
+        let sliders_w = 24.0;
+        let sliders_seg = sliders_w + 6.0;
+
+        let net_txt = if !self.wifi_enabled {
+            "Off".to_string()
+        } else if !self.wifi_ssid.is_empty() {
+            clip_chars(&self.wifi_ssid, 10)
+        } else {
+            "Net".to_string()
+        };
+        let net_m = ctx.measure_text(&net_txt, FontWeight::Semibold, 11.0, scale);
+        let bt_extra = if self.bt_connected { 8.0 } else { 0.0 };
+        let wifi_w = 18.0 + net_m.width + bt_extra + 10.0;
+        let wifi_seg = wifi_w + 6.0;
+
+        let aud_info = self.audio.map(|aud| {
+            let txt = if aud.muted {
+                "Mute".to_string()
+            } else {
+                format!("{}%", aud.percent)
+            };
+            let vm = ctx.measure_text(&txt, FontWeight::Semibold, 11.5, scale);
+            (aud, txt, 20.0 + vm.width + 8.0)
+        });
+        let vol_seg = aud_info.as_ref().map_or(0.0, |(_, _, vw)| *vw);
+
+        let cluster_pad = 12.0;
+        let cluster_left_pad = if vol_seg > 0.0 { 6.0 } else { 4.0 };
+        let cluster_w = cluster_left_pad + vol_seg + wifi_seg + sliders_seg + bat_seg + clock_seg + cluster_pad;
+        let cluster_x = (w - 8.0 - cluster_w).max(right_min_x);
+        let cluster_y = 3.0;
+        let cluster_h = (h - 6.0).max(18.0);
+
+        draw.push_rounded_rect_bordered(
+            cluster_x,
+            cluster_y,
+            (w - 8.0 - cluster_x).max(40.0),
+            cluster_h,
+            cluster_h * 0.5,
+            [0.0, 0.0, 0.0, 0.24],
+            [1.0, 1.0, 1.0, 0.13],
+            1.0,
+        );
+
+        let mut cx_cur = w - 8.0 - cluster_pad;
+
+        // 3a. Clock (Bold Time + Soft Date)
+        cx_cur -= time_m.width;
         draw.push_text_shadowed(
             ctx,
-            &self.clock_text,
-            right_cursor,
-            baseline_main,
+            &self.clock_time_text,
+            cx_cur,
+            baseline_main - 0.5,
             FontWeight::Semibold,
-            13.0,
+            12.5,
             scale,
-            [1.0, 1.0, 1.0, 0.96],
+            [1.0, 1.0, 1.0, 0.98],
         );
-        right_cursor -= 16.0;
+        cx_cur -= date_m.width + 7.0;
+        draw.push_text_shadowed(
+            ctx,
+            &self.clock_date_text,
+            cx_cur,
+            baseline_main - 0.5,
+            FontWeight::Regular,
+            11.5,
+            scale,
+            [0.84, 0.88, 0.95, 0.74],
+        );
+        cx_cur -= 10.0;
+        draw.push_rounded_rect(cx_cur, (h - 10.0) * 0.5, 1.0, 10.0, 0.5, [1.0, 1.0, 1.0, 0.15]);
+        cx_cur -= 10.0;
 
+        // 3b. Battery
         if let Some(bat) = &self.battery {
             let pct_str = format!("{}%", bat.percent);
-            let pct_m = ctx.measure_text(&pct_str, FontWeight::Semibold, 12.0, scale);
-            right_cursor -= pct_m.width;
+            let pct_m = ctx.measure_text(&pct_str, FontWeight::Semibold, 11.5, scale);
+            cx_cur -= pct_m.width;
             draw.push_text_shadowed(
                 ctx,
                 &pct_str,
-                right_cursor,
+                cx_cur,
                 baseline_main - 0.5,
                 FontWeight::Semibold,
-                12.0,
+                11.5,
                 scale,
-                [1.0, 1.0, 1.0, 0.92],
+                [0.95, 0.97, 1.0, 0.92],
             );
 
-            // Vector macOS battery outline + fill + positive cap
-            let bat_w = 22.0;
-            let bat_h = 11.0;
-            let bat_x = right_cursor - bat_w - 7.0;
+            let bat_w = 19.0;
+            let bat_h = 10.0;
+            let bat_x = cx_cur - bat_w - 6.0;
             let bat_y = (h - bat_h) * 0.5;
             draw.push_rounded_rect_bordered(
                 bat_x,
                 bat_y,
                 bat_w,
                 bat_h,
-                3.0,
-                [1.0, 1.0, 1.0, 0.08],
-                [1.0, 1.0, 1.0, 0.72],
-                1.2,
-            );
-            draw.push_rounded_rect(
-                bat_x + bat_w + 0.5,
-                bat_y + 3.5,
-                2.0,
-                4.0,
+                2.8,
+                [1.0, 1.0, 1.0, 0.06],
+                [1.0, 1.0, 1.0, 0.65],
                 1.0,
-                [1.0, 1.0, 1.0, 0.72],
             );
-            let fill_frac = (bat.percent as f32 / 100.0).clamp(0.08, 1.0);
+            draw.push_rounded_rect(bat_x + bat_w + 0.5, bat_y + 3.0, 1.8, 4.0, 0.9, [1.0, 1.0, 1.0, 0.65]);
+            let fill_frac = (bat.percent as f32 / 100.0).clamp(0.10, 1.0);
             let fill_col = if bat.charging {
-                [0.32, 0.92, 0.55, 0.95]
+                [0.32, 0.92, 0.56, 0.96]
             } else if bat.percent <= 20 {
-                [1.0, 0.34, 0.32, 0.95]
+                [1.0, 0.36, 0.34, 0.96]
             } else {
                 [1.0, 1.0, 1.0, 0.92]
             };
             draw.push_rounded_rect(
-                bat_x + 2.2,
-                bat_y + 2.2,
-                (bat_w - 4.4) * fill_frac,
-                bat_h - 4.4,
-                1.5,
+                bat_x + 2.0,
+                bat_y + 2.0,
+                (bat_w - 4.0) * fill_frac,
+                bat_h - 4.0,
+                1.3,
                 fill_col,
             );
-
-            right_cursor = bat_x - 12.0;
+            cx_cur = bat_x - 10.0;
         }
 
-        // Control Center sliders pill button (Left-click: Control Center, Right-click: Settings)
+        // 3c. Control Center sliders button (hover pill only on hover)
         {
-            let sw_btn = 26.0;
-            let sx = right_cursor - sw_btn;
-            let sy = 4.5;
-            let sh_btn = h - 9.0;
+            let sx = cx_cur - sliders_w;
             let hovered = self.hovered == Some(HitTarget::Settings);
-            draw.push_rounded_rect_bordered(
-                sx,
-                sy,
-                sw_btn,
-                sh_btn,
-                sh_btn * 0.5,
-                if hovered {
-                    GLASS_ACTIVE_CAPSULE
-                } else {
-                    GLASS_FILL
-                },
-                GLASS_BORDER,
-                1.0,
-            );
-            // Minimalist macOS Control Center style 2-row sliders glyph
-            let cx = sx + sw_btn * 0.5;
+            if hovered {
+                draw.push_rounded_rect(sx, cluster_y + 2.0, sliders_w, cluster_h - 4.0, (cluster_h - 4.0) * 0.5, GLASS_ACTIVE_CAPSULE);
+            }
+            let cx = sx + sliders_w * 0.5;
             let cy = h * 0.5;
-            draw.push_rounded_rect(cx - 5.5, cy - 3.2, 11.0, 1.4, 0.7, [1.0, 1.0, 1.0, 0.78]);
-            draw.push_circle(cx + 2.2, cy - 2.5, 2.0, [1.0, 1.0, 1.0, 0.96]);
-            draw.push_rounded_rect(cx - 5.5, cy + 1.8, 11.0, 1.4, 0.7, [1.0, 1.0, 1.0, 0.78]);
-            draw.push_circle(cx - 2.2, cy + 2.5, 2.0, [1.0, 1.0, 1.0, 0.96]);
+            draw.push_rounded_rect(cx - 5.5, cy - 3.0, 11.0, 1.4, 0.7, [1.0, 1.0, 1.0, 0.76]);
+            draw.push_circle(cx + 2.2, cy - 2.3, 1.9, [0.56, 0.84, 1.0, 0.98]);
+            draw.push_rounded_rect(cx - 5.5, cy + 1.6, 11.0, 1.4, 0.7, [1.0, 1.0, 1.0, 0.76]);
+            draw.push_circle(cx - 2.2, cy + 2.3, 1.9, [1.0, 1.0, 1.0, 0.98]);
             self.hitboxes.push(MenuHitbox {
                 id: HitTarget::Settings,
                 x: sx,
                 y: 0.0,
-                w: sw_btn,
+                w: sliders_w,
                 h,
                 action: MenuAction::ToggleControlCenter,
                 tray_key: None,
             });
-            right_cursor = sx - 8.0;
+            cx_cur = sx - 6.0;
         }
 
-        // Compact Wi-Fi / Bluetooth status pill (opens Control Center)
-        {
-            let net_txt = if !self.wifi_enabled {
-                "Wi-Fi off".to_string()
-            } else if !self.wifi_ssid.is_empty() {
-                clip_chars(&self.wifi_ssid, 12)
-            } else {
-                "Net".to_string()
-            };
-            let nm = ctx.measure_text(&net_txt, FontWeight::Semibold, 11.0, scale);
-            let bt_extra = if self.bt_connected { 8.0 } else { 0.0 };
-            let nw = (22.0 + nm.width + bt_extra + 10.0).max(48.0);
-            let nx = right_cursor - nw;
-            let ny = 4.5;
-            let nh = h - 9.0;
+        // 3d. Clean 4-bar ascending signal Wi-Fi + SSID (+ BT blue indicator)
+        if cx_cur - wifi_w >= right_min_x {
+            let nx = cx_cur - wifi_w;
             let hovered = self.hovered == Some(HitTarget::WifiStatus);
-            draw.push_rounded_rect_bordered(
-                nx,
-                ny,
-                nw,
-                nh,
-                nh * 0.5,
-                if hovered {
-                    GLASS_ACTIVE_CAPSULE
-                } else {
-                    GLASS_FILL
-                },
-                GLASS_BORDER,
-                1.0,
-            );
-            let wx = nx + 11.5;
-            let wy = h * 0.5 + 3.5;
+            if hovered {
+                draw.push_rounded_rect(nx, cluster_y + 2.0, wifi_w, cluster_h - 4.0, (cluster_h - 4.0) * 0.5, GLASS_ACTIVE_CAPSULE);
+            }
+            let sig_x = nx + 6.0;
+            let sig_base_y = h * 0.5 + 4.5;
             let w_col = if self.wifi_enabled {
-                [0.45, 0.85, 1.0, 0.96]
+                [0.45, 0.84, 1.0, 0.96]
             } else {
-                [1.0, 1.0, 1.0, 0.35]
+                [1.0, 1.0, 1.0, 0.34]
             };
-            draw.push_circle(wx, wy, 1.4, w_col);
-            draw.push_rounded_rect(wx - 3.0, wy - 3.2, 6.0, 1.4, 0.7, w_col);
-            draw.push_rounded_rect(wx - 5.0, wy - 6.0, 10.0, 1.4, 0.7, w_col);
+            let heights = [3.0f32, 5.0, 7.2, 9.5];
+            for (i, bh) in heights.iter().enumerate() {
+                draw.push_rounded_rect(
+                    sig_x + i as f32 * 2.8,
+                    sig_base_y - bh,
+                    1.9,
+                    *bh,
+                    0.95,
+                    w_col,
+                );
+            }
             draw.push_text_shadowed(
                 ctx,
                 &net_txt,
-                nx + 20.0,
+                sig_x + 13.0,
                 baseline_main - 0.5,
                 FontWeight::Semibold,
                 11.0,
                 scale,
-                [1.0, 1.0, 1.0, if self.wifi_enabled { 0.92 } else { 0.56 }],
+                [0.96, 0.98, 1.0, if self.wifi_enabled { 0.92 } else { 0.52 }],
             );
             if self.bt_connected {
-                draw.push_circle(nx + nw - 8.5, h * 0.5, 2.5, [0.35, 0.68, 1.0, 0.95]);
+                draw.push_circle(nx + wifi_w - 6.0, h * 0.5, 2.3, [0.42, 0.74, 1.0, 0.96]);
             }
             self.hitboxes.push(MenuHitbox {
                 id: HitTarget::WifiStatus,
                 x: nx,
                 y: 0.0,
-                w: nw,
+                w: wifi_w,
                 h,
                 action: MenuAction::ToggleControlCenter,
                 tray_key: None,
             });
-            right_cursor = nx - 8.0;
+            cx_cur = nx - 6.0;
         }
 
-        // Interactive Audio Volume pill (Click = Mute, Wheel = +/- 5%)
-        if let Some(aud) = self.audio {
-            let vol_txt = if aud.muted {
-                "Muted".to_string()
-            } else {
-                format!("{}%", aud.percent)
-            };
-            let vm = ctx.measure_text(&vol_txt, FontWeight::Semibold, 11.5, scale);
-            let vw = (24.0 + vm.width + 12.0).max(52.0);
-            let vx = right_cursor - vw;
-            let vy = 4.5;
-            let vh = h - 9.0;
-            let hovered = self.hovered == Some(HitTarget::Volume);
-            let fill = if aud.muted {
-                [1.0, 0.36, 0.36, if hovered { 0.24 } else { 0.14 }]
-            } else if hovered {
-                GLASS_ACTIVE_CAPSULE
-            } else {
-                GLASS_FILL
-            };
-            let bdr = if aud.muted {
-                [1.0, 0.52, 0.52, 0.40]
-            } else {
-                GLASS_BORDER
-            };
-            draw.push_rounded_rect_bordered(vx, vy, vw, vh, vh * 0.5, fill, bdr, 1.0);
+        // 3e. Interactive Audio Volume (Click = Mute, Wheel = +/- 5%)
+        if let Some((aud, vol_txt, vw)) = aud_info {
+            if cx_cur - vw >= right_min_x {
+                let vx = cx_cur - vw;
+                let hovered = self.hovered == Some(HitTarget::Volume);
+                if aud.muted {
+                    draw.push_rounded_rect(vx, cluster_y + 2.0, vw, cluster_h - 4.0, (cluster_h - 4.0) * 0.5, [1.0, 0.34, 0.34, if hovered { 0.32 } else { 0.18 }]);
+                } else if hovered {
+                    draw.push_rounded_rect(vx, cluster_y + 2.0, vw, cluster_h - 4.0, (cluster_h - 4.0) * 0.5, GLASS_ACTIVE_CAPSULE);
+                }
 
-            // Vector speaker cone + dynamic level bars
-            let sp_x = vx + 9.0;
-            let sp_y = h * 0.5;
-            let icon_col = if aud.muted {
-                [1.0, 0.62, 0.62, 0.96]
-            } else {
-                [1.0, 1.0, 1.0, 0.94]
-            };
-            draw.push_rounded_rect(sp_x, sp_y - 2.2, 2.8, 4.4, 0.7, icon_col);
-            draw.push_rounded_rect(sp_x + 2.4, sp_y - 3.8, 3.0, 7.6, 1.0, icon_col);
-            if aud.muted {
-                draw.push_rounded_rect(sp_x + 7.2, sp_y - 1.2, 3.8, 1.8, 0.6, [1.0, 0.48, 0.48, 0.95]);
-            } else {
-                if aud.percent > 5 {
-                    draw.push_rounded_rect(sp_x + 7.0, sp_y - 2.0, 1.6, 4.0, 0.8, icon_col);
+                let sp_x = vx + 7.0;
+                let sp_y = h * 0.5;
+                let icon_col = if aud.muted {
+                    [1.0, 0.62, 0.62, 0.96]
+                } else {
+                    [1.0, 1.0, 1.0, 0.92]
+                };
+                draw.push_rounded_rect(sp_x, sp_y - 2.0, 2.5, 4.0, 0.6, icon_col);
+                draw.push_rounded_rect(sp_x + 2.2, sp_y - 3.6, 2.6, 7.2, 0.8, icon_col);
+                if aud.muted {
+                    draw.push_rounded_rect(sp_x + 6.2, sp_y - 0.9, 3.6, 1.8, 0.7, [1.0, 0.48, 0.48, 0.96]);
+                } else {
+                    if aud.percent > 5 {
+                        draw.push_rounded_rect(sp_x + 6.2, sp_y - 2.2, 1.6, 4.4, 0.8, [0.56, 0.84, 1.0, 0.90]);
+                    }
+                    if aud.percent > 45 {
+                        draw.push_rounded_rect(sp_x + 8.6, sp_y - 3.8, 1.6, 7.6, 0.8, [0.56, 0.84, 1.0, 0.80]);
+                    }
                 }
-                if aud.percent > 35 {
-                    draw.push_rounded_rect(sp_x + 9.4, sp_y - 3.4, 1.6, 6.8, 0.8, icon_col);
-                }
-                if aud.percent > 70 {
-                    draw.push_rounded_rect(sp_x + 11.8, sp_y - 4.8, 1.6, 9.6, 0.8, icon_col);
-                }
+                draw.push_text_shadowed(
+                    ctx,
+                    &vol_txt,
+                    vx + 19.5,
+                    baseline_main - 0.5,
+                    FontWeight::Semibold,
+                    11.5,
+                    scale,
+                    [0.96, 0.98, 1.0, 0.94],
+                );
+                self.hitboxes.push(MenuHitbox {
+                    id: HitTarget::Volume,
+                    x: vx,
+                    y: 0.0,
+                    w: vw,
+                    h,
+                    action: MenuAction::ToggleAudioMute,
+                    tray_key: None,
+                });
             }
-
-            draw.push_text_shadowed(
-                ctx,
-                &vol_txt,
-                vx + 24.5,
-                baseline_main - 0.5,
-                FontWeight::Semibold,
-                11.5,
-                scale,
-                [1.0, 1.0, 1.0, 0.94],
-            );
-            self.hitboxes.push(MenuHitbox {
-                id: HitTarget::Volume,
-                x: vx,
-                y: 0.0,
-                w: vw,
-                h,
-                action: MenuAction::ToggleAudioMute,
-                tray_key: None,
-            });
-            right_cursor = vx - 8.0;
         }
 
-        // Liquid Glass / Game bypass indicator pill
+        let mut right_cursor = cluster_x - 8.0;
+
+        // 3f. Compact GAME / Glass Status pill left of unified control capsule (hover-highlighted)
         if state.fullscreen_active || state.game_active || self.manual_game_mode {
             let badge_label = "GAME";
             let bm = ctx.measure_text(badge_label, FontWeight::Semibold, 11.0, scale);
             let bw = bm.width + 20.0;
-            let bx = right_cursor - bw;
-            let by = 5.0;
-            let bh = h - 10.0;
-            let hovered = self.hovered == Some(HitTarget::GameBadge);
-            draw.push_rounded_rect_bordered(
-                bx,
-                by,
-                bw,
-                bh,
-                bh * 0.5,
-                if hovered {
-                    [0.24, 0.88, 0.50, 0.36]
-                } else {
-                    [0.18, 0.82, 0.45, 0.25]
-                },
-                [0.45, 0.98, 0.65, 0.60],
-                1.0,
-            );
-            draw.push_circle(bx + 8.0, h * 0.5, 3.0, [0.38, 0.96, 0.56, 1.0]);
-            draw.push_text_shadowed(
-                ctx,
-                badge_label,
-                bx + 14.0,
-                baseline_main - 0.5,
-                FontWeight::Semibold,
-                11.0,
-                scale,
-                [0.92, 1.0, 0.94, 0.98],
-            );
-            self.hitboxes.push(MenuHitbox {
-                id: HitTarget::GameBadge,
-                x: bx,
-                y: 0.0,
-                w: bw,
-                h,
-                action: MenuAction::ToggleGameMode,
-                tray_key: None,
-            });
-            right_cursor = bx - 10.0;
+            if right_cursor - bw >= right_min_x {
+                let bx = right_cursor - bw;
+                let by = 4.0;
+                let bh = (h - 8.0).max(18.0);
+                let hovered = self.hovered == Some(HitTarget::GameBadge);
+                draw.push_rounded_rect_bordered(
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    bh * 0.5,
+                    if hovered {
+                        [0.24, 0.88, 0.50, 0.38]
+                    } else {
+                        [0.16, 0.78, 0.44, 0.26]
+                    },
+                    [0.45, 0.98, 0.65, 0.55],
+                    1.0,
+                );
+                draw.push_circle(bx + 8.0, h * 0.5, 2.8, [0.38, 0.96, 0.56, 1.0]);
+                draw.push_text_shadowed(
+                    ctx,
+                    badge_label,
+                    bx + 14.0,
+                    baseline_main - 0.5,
+                    FontWeight::Semibold,
+                    11.0,
+                    scale,
+                    [0.92, 1.0, 0.94, 0.98],
+                );
+                self.hitboxes.push(MenuHitbox {
+                    id: HitTarget::GameBadge,
+                    x: bx,
+                    y: 0.0,
+                    w: bw,
+                    h,
+                    action: MenuAction::ToggleGameMode,
+                    tray_key: None,
+                });
+                right_cursor = bx - 8.0;
+            }
         } else if state.liquid_glass_available {
             let label = if state.liquid_glass_enabled {
                 "Glass"
             } else {
                 "Flat"
             };
-            let lm = ctx.measure_text(label, FontWeight::Semibold, 11.5, scale);
-            let bw = lm.width + 22.0;
-            let bx = right_cursor - bw;
-            let by = 4.5;
-            let bh = h - 9.0;
-            let hovered = self.hovered == Some(HitTarget::GlassToggle);
-            draw.push_rounded_rect_bordered(
-                bx,
-                by,
-                bw,
-                bh,
-                bh * 0.5,
+            let lm = ctx.measure_text(label, FontWeight::Semibold, 11.0, scale);
+            let bw = lm.width + 20.0;
+            if right_cursor - bw >= right_min_x {
+                let bx = right_cursor - bw;
+                let by = 4.0;
+                let bh = (h - 8.0).max(18.0);
+                let hovered = self.hovered == Some(HitTarget::GlassToggle);
                 if hovered {
-                    GLASS_ACTIVE_CAPSULE
+                    draw.push_rounded_rect_bordered(
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        bh * 0.5,
+                        GLASS_ACTIVE_CAPSULE,
+                        [1.0, 1.0, 1.0, 0.20],
+                        1.0,
+                    );
+                }
+                let dot_col = if state.liquid_glass_enabled {
+                    [0.54, 0.86, 1.0, 0.96]
                 } else {
-                    GLASS_FILL
-                },
-                GLASS_BORDER,
-                1.0,
-            );
-            let dot_col = if state.liquid_glass_enabled {
-                [1.0, 1.0, 1.0, 0.96]
-            } else {
-                [1.0, 1.0, 1.0, 0.40]
-            };
-            draw.push_circle(bx + 9.0, h * 0.5, 3.2, dot_col);
-            draw.push_text_shadowed(
-                ctx,
-                label,
-                bx + 15.5,
-                baseline_main - 0.5,
-                FontWeight::Semibold,
-                11.5,
-                scale,
-                [1.0, 1.0, 1.0, 0.94],
-            );
-            self.hitboxes.push(MenuHitbox {
-                id: HitTarget::GlassToggle,
-                x: bx,
-                y: 0.0,
-                w: bw,
-                h,
-                action: MenuAction::ToggleGlass,
-                tray_key: None,
-            });
-            right_cursor = bx - 10.0;
+                    [1.0, 1.0, 1.0, 0.40]
+                };
+                draw.push_circle(bx + 7.5, h * 0.5, 2.8, dot_col);
+                draw.push_text_shadowed(
+                    ctx,
+                    label,
+                    bx + 14.0,
+                    baseline_main - 0.5,
+                    FontWeight::Semibold,
+                    11.0,
+                    scale,
+                    [0.94, 0.96, 1.0, 0.88],
+                );
+                self.hitboxes.push(MenuHitbox {
+                    id: HitTarget::GlassToggle,
+                    x: bx,
+                    y: 0.0,
+                    w: bw,
+                    h,
+                    action: MenuAction::ToggleGlass,
+                    tray_key: None,
+                });
+                right_cursor = bx - 6.0;
+            }
         }
 
-        // 4. StatusNotifierItem System Tray icons strictly left of the Glass pill
-        let tray_px = (18.0 * scale).round() as u32;
+        // 4. StatusNotifierItem System Tray icons strictly right of Center Spaces
+        let tray_px = (16.0 * scale).round() as u32;
         let active_keys: HashSet<&str> = tray_items.iter().map(|it| it.key.as_str()).collect();
         self.uploaded_tray_revs.retain(|k, (_, old_px)| {
             if active_keys.contains(k.as_str()) && *old_px == tray_px {
@@ -1189,9 +1251,9 @@ impl MenuBar {
             }
         });
 
-        let center_limit = group_x + group_w + 14.0;
-        let slot_size = 24.0;
-        let icon_draw_size = 18.0;
+        let center_limit = right_min_x;
+        let slot_size = 22.0;
+        let icon_draw_size = 16.0;
         let mut tray_x = right_cursor;
 
         for (idx, item) in tray_items.iter().rev().enumerate() {
@@ -1234,15 +1296,13 @@ impl MenuBar {
 
             let hovered = self.hovered == Some(HitTarget::TrayItem(idx));
             if hovered {
-                draw.push_rounded_rect_bordered(
+                draw.push_rounded_rect(
                     tray_x,
                     (h - slot_size) * 0.5,
                     slot_size,
                     slot_size,
-                    7.0,
+                    slot_size * 0.5,
                     GLASS_ACTIVE_CAPSULE,
-                    GLASS_BORDER,
-                    1.0,
                 );
             }
             if let Some(icon) = tex {
@@ -1265,18 +1325,18 @@ impl MenuBar {
                 },
                 tray_key: Some((item.key.clone(), anchor_right_px)),
             });
-            tray_x -= 4.0;
+            tray_x -= 3.0;
         }
 
         // 5. Compact Now Playing Media pill when MPRIS track active & space available
         if !self.media_text.is_empty() {
-            let media_lbl = clip_chars(&self.media_text, 22);
+            let media_lbl = clip_chars(&self.media_text, 20);
             let mm = ctx.measure_text(&media_lbl, FontWeight::Regular, 11.0, scale);
-            let mw = (24.0 + mm.width + 10.0).min(190.0);
+            let mw = (22.0 + mm.width + 10.0).min(176.0);
             if tray_x - mw >= center_limit + 6.0 {
                 let mx = tray_x - mw;
-                let my = 4.5;
-                let mh = h - 9.0;
+                let my = 4.0;
+                let mh = (h - 8.0).max(18.0);
                 let hovered = self.hovered == Some(HitTarget::MediaPill);
                 draw.push_rounded_rect_bordered(
                     mx,
@@ -1287,9 +1347,9 @@ impl MenuBar {
                     if hovered {
                         GLASS_ACTIVE_CAPSULE
                     } else {
-                        GLASS_FILL
+                        [0.0, 0.0, 0.0, 0.20]
                     },
-                    GLASS_BORDER,
+                    [1.0, 1.0, 1.0, 0.14],
                     1.0,
                 );
                 let dot_col = if self.media_playing {
@@ -1298,20 +1358,20 @@ impl MenuBar {
                     [1.0, 1.0, 1.0, 0.48]
                 };
                 if self.media_playing {
-                    draw.push_circle(mx + 11.0, h * 0.5, 3.2, dot_col);
+                    draw.push_circle(mx + 10.0, h * 0.5, 3.0, dot_col);
                 } else {
-                    draw.push_rounded_rect(mx + 8.5, h * 0.5 - 3.5, 2.0, 7.0, 0.7, dot_col);
-                    draw.push_rounded_rect(mx + 11.5, h * 0.5 - 3.5, 2.0, 7.0, 0.7, dot_col);
+                    draw.push_rounded_rect(mx + 8.0, h * 0.5 - 3.0, 1.8, 6.0, 0.6, dot_col);
+                    draw.push_rounded_rect(mx + 10.8, h * 0.5 - 3.0, 1.8, 6.0, 0.6, dot_col);
                 }
                 draw.push_text_shadowed(
                     ctx,
                     &media_lbl,
-                    mx + 19.0,
+                    mx + 17.5,
                     baseline_main - 0.5,
                     FontWeight::Regular,
                     11.0,
                     scale,
-                    [1.0, 1.0, 1.0, 0.92],
+                    [0.95, 0.97, 1.0, 0.92],
                 );
                 self.hitboxes.push(MenuHitbox {
                     id: HitTarget::MediaPill,

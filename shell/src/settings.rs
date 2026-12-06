@@ -16,8 +16,7 @@ use crate::config::{
 };
 use crate::ipc::{GlassRegion, WayfireIpc, WayfireStateSnapshot};
 use crate::render::{
-    DrawList, FontWeight, RenderContext, GLASS_ACTIVE_CAPSULE, GLASS_BORDER, GLASS_FILL,
-    GLASS_HOVER_CAPSULE, GLASS_PANEL_FILL,
+    DrawList, FontWeight, RenderContext, GLASS_ACTIVE_CAPSULE, GLASS_FILL, GLASS_HOVER_CAPSULE,
 };
 use crate::sysinfo::{SysCmd, SystemSnapshot};
 use crate::wallpaper::spawn_native_folder_dialog;
@@ -49,7 +48,7 @@ impl SettingsTab {
             (SettingsTab::Widgets, "Виджеты стола", "PTY HUD и визуализаторы"),
             (SettingsTab::Wallpapers, "Обои", "Папка, галерея и таймер"),
             (SettingsTab::Appearance, "Liquid Glass", "Шейдер, MenuBar и Dock"),
-            (SettingsTab::Animations, "Анимации и Ввод", "Пружины, мышь и подсветка"),
+            (SettingsTab::Animations, "Мышь и Анимации", "Чувствительность, ввод и пружины"),
             (SettingsTab::Hotkeys, "Горячие клавиши", "Бинды и запуск программ"),
             (SettingsTab::Performance, "Игры и GPU", "iGPU, ОЗУ и Direct Scanout"),
             (SettingsTab::System, "Система", "Wi-Fi, BT, экран и питание"),
@@ -148,6 +147,7 @@ enum HitAction {
     ToggleDirectScanout,
     ToggleMouseFlatProfile,
     ToggleMouseNaturalScroll,
+    SetMouseSpeedPreset(i32),
     // Hotkeys tab
     SelectHotkeyRow(usize),
     RecordHotkeyRow(usize),
@@ -474,13 +474,13 @@ impl SettingsWindow {
                 presets_h + self.config.widgets.len() as f32 * 80.0
             }
             SettingsTab::Appearance => 50.0 + 9.0 * 48.0 + 52.0,
-            SettingsTab::Animations => 4.0 * 52.0 + 74.0 + 5.0 * 48.0,
+            SettingsTab::Animations => 52.0 + 44.0 + 48.0 * 4.0 + 70.0 + 50.0 * 4.0,
             SettingsTab::Hotkeys => 44.0 + self.filtered_indices.len() as f32 * 54.0,
             SettingsTab::Wallpapers | SettingsTab::Performance => 0.0,
             SettingsTab::System => {
                 let wifi_n = self.sys_snap.wifi_networks.len().clamp(1, 6) as f32;
                 let bt_n = self.sys_snap.bt_devices.len().clamp(1, 5) as f32;
-                365.0 + wifi_n * 42.0 + bt_n * 42.0
+                415.0 + wifi_n * 42.0 + bt_n * 42.0
             }
         };
         (content_h - view_h).max(0.0)
@@ -740,18 +740,25 @@ impl SettingsWindow {
             }
             HitAction::ToggleMouseFlatProfile => {
                 self.mouse_is_flat = !self.mouse_is_flat;
-                let prof = if self.mouse_is_flat { "flat" } else { "adaptive" };
-                run_update_input(&["mouse-profile", prof]);
+                self.sync_input_to_ini();
+                self.status_banner = format!(
+                    "Профиль мыши: {}",
+                    if self.mouse_is_flat { "Flat (игровой без ускорения)" } else { "Adaptive" }
+                );
                 self.dirty = true;
                 return None;
             }
             HitAction::ToggleMouseNaturalScroll => {
                 self.mouse_natural_scroll = !self.mouse_natural_scroll;
-                let val = if self.mouse_natural_scroll { "true" } else { "false" };
-                let ini_path = wayfire_ini_path();
-                let mut ini = IniEditor::load(&ini_path);
-                ini.set("input", "natural_scroll", val);
-                let _ = ini.save(&ini_path);
+                self.sync_input_to_ini();
+                self.dirty = true;
+                return None;
+            }
+            HitAction::SetMouseSpeedPreset(milli) => {
+                let spd = (milli as f32 / 100.0).clamp(-1.0, 1.0);
+                self.mouse_speed = spd;
+                self.sync_input_to_ini();
+                self.status_banner = format!("Чувствительность мыши: {:.2}", spd);
                 self.dirty = true;
                 return None;
             }
@@ -917,22 +924,37 @@ impl SettingsWindow {
             SliderId::MouseCursorSpeed => {
                 let speed = ((val * 20.0).round() / 20.0).clamp(-1.0, 1.0);
                 self.mouse_speed = speed;
-                run_update_input(&["mouse-speed", &format!("{:.2}", speed)]);
+                self.dirty = true;
+                if persist_ini {
+                    self.sync_input_to_ini();
+                    self.status_banner = format!("Чувствительность мыши: {:.2}", speed);
+                }
+                return None;
             }
             SliderId::MouseScrollSpeed => {
                 let speed = ((val * 10.0).round() / 10.0).clamp(0.2, 5.0);
                 self.mouse_scroll = speed;
-                run_update_input(&["mouse-scroll", &format!("{:.1}", speed)]);
+                self.dirty = true;
+                if persist_ini {
+                    self.sync_input_to_ini();
+                }
+                return None;
             }
             SliderId::KeyboardBacklight => {
-                self.kbd_backlight = val.round();
-                let lvl = match self.kbd_backlight as i32 {
-                    0 => "off",
-                    1 => "low",
-                    2 => "med",
-                    _ => "high",
-                };
-                run_update_input(&["kbd-led", lvl]);
+                let next = val.round();
+                let changed = (self.kbd_backlight - next).abs() > 0.1;
+                self.kbd_backlight = next;
+                self.dirty = true;
+                if changed || persist_ini {
+                    let lvl = match self.kbd_backlight as i32 {
+                        0 => "off",
+                        1 => "low",
+                        2 => "med",
+                        _ => "high",
+                    };
+                    run_update_input(&["kbd-led", lvl]);
+                }
+                return None;
             }
             SliderId::SysBrightness => {
                 let pct = val.round().clamp(5.0, 100.0) as u8;
@@ -1003,6 +1025,24 @@ impl SettingsWindow {
         if let Some(s) = ini.get("input", "natural_scroll") {
             self.mouse_natural_scroll = s.trim() == "true";
         }
+    }
+
+    fn sync_input_to_ini(&self) {
+        let p = wayfire_ini_path();
+        let mut ini = IniEditor::load(&p);
+        ini.set("input", "mouse_cursor_speed", &format!("{:.2}", self.mouse_speed));
+        ini.set("input", "mouse_scroll_speed", &format!("{:.1}", self.mouse_scroll));
+        ini.set(
+            "input",
+            "mouse_accel_profile",
+            if self.mouse_is_flat { "flat" } else { "adaptive" },
+        );
+        ini.set(
+            "input",
+            "natural_scroll",
+            if self.mouse_natural_scroll { "true" } else { "false" },
+        );
+        let _ = ini.save(&p);
     }
 
     fn sync_appearance_to_ini(&self) {
@@ -1471,15 +1511,13 @@ impl SettingsWindow {
 
         let p = self.reveal_spring.value.clamp(0.0, 1.05);
         let alpha = p.clamp(0.0, 1.0);
-        let ui_scale = 0.94 + 0.06 * p;
         let scale = self.scale.max(1) as f32;
 
-        let base_w = self.width as f32 - MARGIN * 2.0;
-        let base_h = self.height as f32 - MARGIN * 2.0;
-        let w = base_w * ui_scale;
-        let h = base_h * ui_scale;
-        let x = MARGIN + (base_w - w) * 0.5;
-        let y = MARGIN + (base_h - h) * 0.5;
+        // Align 1:1 with custom GlassRegion so libliquid-glass rim is the single card frame
+        let x = MARGIN;
+        let y = MARGIN;
+        let w = self.width as f32 - MARGIN * 2.0;
+        let h = self.height as f32 - MARGIN * 2.0;
 
         draw.push_soft_shadow(x + 2.0, y + 6.0, w - 4.0, h - 2.0, CARD_RADIUS, 14.0, [0.0, 0.0, 0.0, 0.30 * alpha]);
         draw.push_rounded_rect_glass(
@@ -1488,10 +1526,10 @@ impl SettingsWindow {
             w,
             h,
             CARD_RADIUS,
-            [GLASS_PANEL_FILL[0], GLASS_PANEL_FILL[1], GLASS_PANEL_FILL[2], GLASS_PANEL_FILL[3] * alpha],
-            [GLASS_BORDER[0], GLASS_BORDER[1], GLASS_BORDER[2], GLASS_BORDER[3] * alpha],
-            1.1,
-            0.055 * alpha,
+            [0.04, 0.06, 0.10, 0.34 * alpha],
+            [1.0, 1.0, 1.0, 0.08 * alpha],
+            0.8,
+            0.03 * alpha,
         );
 
         // Left Sidebar
@@ -1767,52 +1805,54 @@ impl SettingsWindow {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_animations_tab(&mut self, ctx: &mut RenderContext, draw: &mut DrawList, x: f32, y_top: f32, w: f32, y_bot: f32, alpha: f32, scale: f32) {
-        let an = self.config.animations.clone();
-        let rows: &[(SliderId, &str, f32, f32, f32, String)] = &[
-            (SliderId::SpringStiffness, "Жесткость пружинного движка (Stiffness)", an.spring_stiffness, 180.0, 750.0, format!("{:.0}", an.spring_stiffness)),
-            (SliderId::SpringDamping, "Затухание пружин (Damping)", an.spring_damping, 14.0, 60.0, format!("{:.0}", an.spring_damping)),
-            (SliderId::WayfireAnimMs, "Длительность анимации окон (animate)", an.wayfire_anim_ms as f32, 100.0, 500.0, format!("{} мс", an.wayfire_anim_ms)),
-            (SliderId::VswitchMs, "Инерция перелистывания столов (vswitch)", an.vswitch_ms as f32, 100.0, 500.0, format!("{} мс", an.vswitch_ms)),
-        ];
-
         let mut cy = y_top - self.scroll_px;
-        for (id, label, val, min, max, val_txt) in rows {
-            if cy + 44.0 >= y_top && cy <= y_bot {
-                self.draw_slider_row(ctx, draw, x, cy, w, *id, label, *val, *min, *max, val_txt, alpha, scale);
-            }
-            cy += 50.0;
-        }
 
-        if cy + 62.0 >= y_top && cy <= y_bot {
-            draw.push_rounded_rect_bordered(x, cy + 4.0, w, 56.0, 12.0, [1.0, 1.0, 1.0, 0.04 * alpha], [1.0, 1.0, 1.0, 0.14 * alpha], 1.0);
-            draw.push_text_shadowed(ctx, "Раскладка клавиатуры: English (US) / Russian", x + 14.0, cy + 28.0, FontWeight::Semibold, 12.5, scale, [0.96, 0.97, 1.0, 0.94 * alpha]);
-            draw.push_text_shadowed(ctx, "Переключение: Win + Space или Alt + Shift", x + 14.0, cy + 47.0, FontWeight::Regular, 11.5, scale, [0.78, 0.81, 0.86, 0.82 * alpha]);
-        }
-        cy += 70.0;
-
-        // Mouse & Keyboard hardware controls
+        // Mouse sensitivity & input controls right at the top (immediately visible without scrolling)
         if cy + 44.0 >= y_top && cy <= y_bot {
-            let spd_txt = format!("{:.2}", self.mouse_speed);
-            self.draw_slider_row(ctx, draw, x, cy, w, SliderId::MouseCursorSpeed, "Чувствительность мыши (Cursor Speed)", self.mouse_speed, -1.0, 1.0, &spd_txt, alpha, scale);
+            let spd_txt = format!("{:+.2}", self.mouse_speed);
+            self.draw_slider_row(ctx, draw, x, cy, w, SliderId::MouseCursorSpeed, "Чувствительность мыши (DPI / Cursor Speed)", self.mouse_speed, -1.0, 1.0, &spd_txt, alpha, scale);
         }
         cy += 48.0;
+
+        if cy + 38.0 >= y_top && cy <= y_bot {
+            let presets: [(i32, &str); 5] = [
+                (-75, "−0.75 Снайпер"),
+                (-50, "−0.50 Dota"),
+                (-25, "−0.25 Мягко"),
+                (0, "0.00 Норма"),
+                (35, "+0.35 Быстро"),
+            ];
+            let gap = 8.0;
+            let bw = ((w - gap * 4.0) / 5.0).floor();
+            for (i, (milli, lbl)) in presets.iter().enumerate() {
+                let target = *milli as f32 / 100.0;
+                let active = (self.mouse_speed - target).abs() < 0.04;
+                let bx = x + i as f32 * (bw + gap);
+                self.push_btn(ctx, draw, bx, cy, bw, 32.0, lbl, alpha, active, scale, HitAction::SetMouseSpeedPreset(*milli));
+            }
+        }
+        cy += 42.0;
+
         if cy + 44.0 >= y_top && cy <= y_bot {
             let scr_txt = format!("{:.1}×", self.mouse_scroll);
             self.draw_slider_row(ctx, draw, x, cy, w, SliderId::MouseScrollSpeed, "Скорость колеса мыши (Scroll Speed)", self.mouse_scroll, 0.2, 3.0, &scr_txt, alpha, scale);
         }
         cy += 48.0;
+
         if cy + 44.0 >= y_top && cy <= y_bot {
             draw.push_rounded_rect_bordered(x, cy, w, 44.0, 12.0, [GLASS_FILL[0], GLASS_FILL[1], GLASS_FILL[2], GLASS_FILL[3] * alpha], [1.0, 1.0, 1.0, 0.16 * alpha], 1.0);
             draw.push_text_shadowed(ctx, "Прямой ввод без акселерации (Flat / Gaming Profile)", x + 14.0, cy + 27.0, FontWeight::Semibold, 12.5, scale, [0.98, 0.98, 1.0, 0.95 * alpha]);
             self.draw_toggle(draw, x + w - 58.0, cy + 10.0, self.mouse_is_flat, alpha, HitAction::ToggleMouseFlatProfile);
         }
         cy += 48.0;
+
         if cy + 44.0 >= y_top && cy <= y_bot {
             draw.push_rounded_rect_bordered(x, cy, w, 44.0, 12.0, [GLASS_FILL[0], GLASS_FILL[1], GLASS_FILL[2], GLASS_FILL[3] * alpha], [1.0, 1.0, 1.0, 0.16 * alpha], 1.0);
             draw.push_text_shadowed(ctx, "Естественная прокрутка мыши (Natural Scroll)", x + 14.0, cy + 27.0, FontWeight::Semibold, 12.5, scale, [0.98, 0.98, 1.0, 0.95 * alpha]);
             self.draw_toggle(draw, x + w - 58.0, cy + 10.0, self.mouse_natural_scroll, alpha, HitAction::ToggleMouseNaturalScroll);
         }
         cy += 48.0;
+
         if cy + 44.0 >= y_top && cy <= y_bot {
             let lvl_txt = match self.kbd_backlight.round() as i32 {
                 0 => "Выкл",
@@ -1821,6 +1861,28 @@ impl SettingsWindow {
                 _ => "Макс",
             };
             self.draw_slider_row(ctx, draw, x, cy, w, SliderId::KeyboardBacklight, "Подсветка клавиатуры ASUS TUF", self.kbd_backlight, 0.0, 3.0, lvl_txt, alpha, scale);
+        }
+        cy += 52.0;
+
+        if cy + 62.0 >= y_top && cy <= y_bot {
+            draw.push_rounded_rect_bordered(x, cy, w, 56.0, 12.0, [1.0, 1.0, 1.0, 0.04 * alpha], [1.0, 1.0, 1.0, 0.14 * alpha], 1.0);
+            draw.push_text_shadowed(ctx, "Раскладка клавиатуры: English (US) / Russian", x + 14.0, cy + 24.0, FontWeight::Semibold, 12.5, scale, [0.96, 0.97, 1.0, 0.94 * alpha]);
+            draw.push_text_shadowed(ctx, "Переключение: Win + Space или Alt + Shift", x + 14.0, cy + 43.0, FontWeight::Regular, 11.5, scale, [0.78, 0.81, 0.86, 0.82 * alpha]);
+        }
+        cy += 66.0;
+
+        let an = self.config.animations.clone();
+        let rows: &[(SliderId, &str, f32, f32, f32, String)] = &[
+            (SliderId::SpringStiffness, "Жесткость пружинного движка (Stiffness)", an.spring_stiffness, 180.0, 750.0, format!("{:.0}", an.spring_stiffness)),
+            (SliderId::SpringDamping, "Затухание пружин (Damping)", an.spring_damping, 14.0, 60.0, format!("{:.0}", an.spring_damping)),
+            (SliderId::WayfireAnimMs, "Длительность анимации окон (animate)", an.wayfire_anim_ms as f32, 100.0, 500.0, format!("{} мс", an.wayfire_anim_ms)),
+            (SliderId::VswitchMs, "Инерция перелистывания столов (vswitch)", an.vswitch_ms as f32, 100.0, 500.0, format!("{} мс", an.vswitch_ms)),
+        ];
+        for (id, label, val, min, max, val_txt) in rows {
+            if cy + 44.0 >= y_top && cy <= y_bot {
+                self.draw_slider_row(ctx, draw, x, cy, w, *id, label, *val, *min, *max, val_txt, alpha, scale);
+            }
+            cy += 50.0;
         }
     }
 
@@ -1973,6 +2035,26 @@ impl SettingsWindow {
                     format!("{}%", snap.volume_pct)
                 }
                 .as_str(),
+                alpha,
+                scale,
+            );
+        }
+        cy += 48.0;
+
+        if visible(cy, 42.0) {
+            let spd_txt = format!("{:+.2}", self.mouse_speed);
+            self.draw_slider_row(
+                ctx,
+                draw,
+                x,
+                cy,
+                w,
+                SliderId::MouseCursorSpeed,
+                "Чувствительность мыши (DPI / Speed)",
+                self.mouse_speed,
+                -1.0,
+                1.0,
+                &spd_txt,
                 alpha,
                 scale,
             );

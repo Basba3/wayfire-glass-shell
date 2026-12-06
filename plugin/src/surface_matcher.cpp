@@ -63,10 +63,10 @@ glass_surface_params_t surface_matcher_t::default_params_for_app(const std::stri
 
     if (app_id == "wayfire-glass-menubar")
     {
-        params.corner_radius = 16.0f;
-        params.bevel_width = 16.0f;
-        params.refraction_strength = 28.0f;
-        params.fresnel_intensity = 0.48f;
+        params.corner_radius = 15.0f;
+        params.bevel_width = 14.0f;
+        params.refraction_strength = 26.0f;
+        params.fresnel_intensity = 0.40f;
     }
     else if (app_id == "wayfire-glass-dock")
     {
@@ -77,10 +77,39 @@ glass_surface_params_t surface_matcher_t::default_params_for_app(const std::stri
     }
     else if (app_id == "wayfire-glass-launcher")
     {
-        params.corner_radius = 24.0f;
-        params.bevel_width = 22.0f;
-        params.refraction_strength = 38.0f;
-        params.fresnel_intensity = 0.54f;
+        params.has_custom_region = true;
+        params.local_region = {16.0, 16.0, 628.0, 440.0};
+        params.corner_radius = 22.0f;
+        params.bevel_width = 20.0f;
+        params.refraction_strength = 36.0f;
+        params.fresnel_intensity = 0.48f;
+    }
+    else if (app_id == "wayfire-glass-settings")
+    {
+        params.has_custom_region = true;
+        params.local_region = {14.0, 14.0, 852.0, 582.0};
+        params.corner_radius = 22.0f;
+        params.bevel_width = 20.0f;
+        params.refraction_strength = 34.0f;
+        params.fresnel_intensity = 0.46f;
+    }
+    else if (app_id == "wayfire-glass-control")
+    {
+        params.has_custom_region = true;
+        params.local_region = {10.0, 10.0, 362.0, 528.0};
+        params.corner_radius = 22.0f;
+        params.bevel_width = 20.0f;
+        params.refraction_strength = 34.0f;
+        params.fresnel_intensity = 0.46f;
+    }
+    else if (app_id == "wayfire-glass-wallpapers")
+    {
+        params.has_custom_region = true;
+        params.local_region = {14.0, 14.0, 872.0, 542.0};
+        params.corner_radius = 22.0f;
+        params.bevel_width = 20.0f;
+        params.refraction_strength = 34.0f;
+        params.fresnel_intensity = 0.46f;
     }
     else if (app_id.rfind("wayfire-glass-widget", 0) == 0)
     {
@@ -110,7 +139,11 @@ void surface_matcher_t::apply_global_to(glass_surface_params_t& params, const st
     {
         params.tint_color = glm::vec4(0.95f, 0.95f, 0.95f, global_override.tint_alpha);
     }
-    if (global_override.has_corner_radius)
+    const bool fixed_modal_card = app_id == "wayfire-glass-launcher" ||
+        app_id == "wayfire-glass-settings" ||
+        app_id == "wayfire-glass-control" ||
+        app_id == "wayfire-glass-wallpapers";
+    if (global_override.has_corner_radius && !fixed_modal_card)
     {
         params.corner_radius = global_override.corner_radius;
     }

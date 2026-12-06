@@ -206,6 +206,7 @@ pub struct WayfireIpc {
     rpc_stream: Option<UnixStream>,
     pub state: WayfireStateSnapshot,
     sent_regions: HashMap<String, GlassRegion>,
+    pending_regions: HashMap<String, GlassRegion>,
     pub dirty: bool,
 }
 
@@ -259,6 +260,7 @@ impl WayfireIpc {
             rpc_stream: None,
             state: WayfireStateSnapshot::default(),
             sent_regions: HashMap::new(),
+            pending_regions: HashMap::new(),
             dirty: false,
         };
         ipc.probe_liquid_glass();
@@ -439,11 +441,37 @@ impl WayfireIpc {
         if !self.state.liquid_glass_available {
             return;
         }
-        if let Some(prev) = self.sent_regions.get(app_id) {
-            if prev.approx_eq(&region) {
-                return;
+        let is_persistent = matches!(app_id, "wayfire-glass-menubar" | "wayfire-glass-dock");
+        if is_persistent {
+            if let Some(prev) = self.sent_regions.get(app_id) {
+                if prev.approx_eq(&region) && !self.pending_regions.contains_key(app_id) {
+                    return;
+                }
             }
         }
+        if !self.send_glass_region_now(app_id, &region) {
+            self.pending_regions.insert(app_id.to_string(), region);
+        }
+    }
+
+    pub fn flush_pending_regions(&mut self) {
+        if !self.state.liquid_glass_available || self.pending_regions.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_regions);
+        for (app_id, region) in pending {
+            if !self.send_glass_region_now(&app_id, &region) {
+                self.pending_regions.insert(app_id, region);
+            }
+        }
+    }
+
+    pub fn clear_glass_region_cache(&mut self, app_id: &str) {
+        self.sent_regions.remove(app_id);
+        self.pending_regions.remove(app_id);
+    }
+
+    fn send_glass_region_now(&mut self, app_id: &str, region: &GlassRegion) -> bool {
         let payload = json!({
             "app-id": app_id,
             "x": region.x,
@@ -453,7 +481,11 @@ impl WayfireIpc {
             "corner-radius": region.corner_radius,
         });
         if self.call_raw("liquid-glass/set-region", payload).is_ok() {
-            self.sent_regions.insert(app_id.to_string(), region);
+            self.pending_regions.remove(app_id);
+            self.sent_regions.insert(app_id.to_string(), region.clone());
+            true
+        } else {
+            false
         }
     }
 

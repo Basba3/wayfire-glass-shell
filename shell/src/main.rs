@@ -945,6 +945,7 @@ fn main() {
 
         if ipc_wakeup.replace(false) {
             if ipc.refresh().is_ok() {
+                ipc.flush_pending_regions();
                 menubar.sync_wayfire_state(&ipc.state, &apps);
                 dock.sync_windows(&ipc.state, &apps);
                 dock.sync_regions(&wayland, &mut ipc);
@@ -1242,6 +1243,7 @@ fn main() {
                 launcher.build_draw_list(&mut renderer, &mut apps, &mut draw_list);
                 if renderer.render_surface(SurfaceRole::Launcher, &draw_list) {
                     launcher.dirty = false;
+                    ipc.flush_pending_regions();
                     if launcher.needs_animation() {
                         wayland.request_frame(SurfaceRole::Launcher);
                     }
@@ -1266,6 +1268,7 @@ fn main() {
                 wallpaper_picker.build_draw_list(&mut renderer, &mut draw_list);
                 if renderer.render_surface(SurfaceRole::Wallpaper, &draw_list) {
                     wallpaper_picker.dirty = false;
+                    ipc.flush_pending_regions();
                     if wallpaper_picker.needs_animation() {
                         wayland.request_frame(SurfaceRole::Wallpaper);
                     }
@@ -1283,6 +1286,7 @@ fn main() {
                 settings_win.build_draw_list(&mut renderer, &mut apps, &ipc.state, &mut draw_list);
                 if renderer.render_surface(SurfaceRole::Settings, &draw_list) {
                     settings_win.dirty = false;
+                    ipc.flush_pending_regions();
                     if settings_win.needs_animation() {
                         wayland.request_frame(SurfaceRole::Settings);
                     }
@@ -1300,6 +1304,7 @@ fn main() {
                 control_center.build_draw_list(&mut renderer, &sys_ctrl.snapshot, &mut draw_list);
                 if renderer.render_surface(SurfaceRole::ControlCenter, &draw_list) {
                     control_center.dirty = false;
+                    ipc.flush_pending_regions();
                     if control_center.needs_animation() {
                         wayland.request_frame(SurfaceRole::ControlCenter);
                     }

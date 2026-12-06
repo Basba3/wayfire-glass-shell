@@ -19,7 +19,7 @@ use crate::config::{home_dir, WallpaperConfig};
 use crate::ipc::{GlassRegion, WayfireIpc};
 use crate::render::{
     DrawList, FontWeight, IconTexture, RenderContext, GLASS_ACTIVE_CAPSULE, GLASS_BORDER,
-    GLASS_FILL, GLASS_HOVER_CAPSULE, GLASS_PANEL_FILL,
+    GLASS_FILL, GLASS_HOVER_CAPSULE,
 };
 use crate::wayland::{SurfaceRole, WaylandAppState};
 
@@ -654,15 +654,12 @@ impl WallpaperPicker {
 
         let p = self.appear_spring.value.clamp(0.0, 1.05);
         let alpha = p.clamp(0.0, 1.0);
-        let ui_scale = 0.95 + 0.05 * p;
         let scale = self.scale.max(1) as f32;
 
-        let base_w = self.surface_w as f32 - MARGIN * 2.0;
-        let base_h = self.surface_h as f32 - MARGIN * 2.0;
-        let w = base_w * ui_scale;
-        let h = base_h * ui_scale;
-        let x = MARGIN + (base_w - w) * 0.5;
-        let y = MARGIN + (base_h - h) * 0.5;
+        let x = MARGIN;
+        let y = MARGIN;
+        let w = self.surface_w as f32 - MARGIN * 2.0;
+        let h = self.surface_h as f32 - MARGIN * 2.0;
 
         draw.push_soft_shadow(x + 2.0, y + 6.0, w - 4.0, h - 2.0, CARD_RADIUS, 14.0, [0.0, 0.0, 0.0, 0.28 * alpha]);
         draw.push_rounded_rect_glass(
@@ -671,10 +668,10 @@ impl WallpaperPicker {
             w,
             h,
             CARD_RADIUS,
-            [GLASS_PANEL_FILL[0], GLASS_PANEL_FILL[1], GLASS_PANEL_FILL[2], GLASS_PANEL_FILL[3] * alpha],
-            [GLASS_BORDER[0], GLASS_BORDER[1], GLASS_BORDER[2], GLASS_BORDER[3] * alpha],
-            1.1,
-            0.055 * alpha,
+            [0.04, 0.06, 0.10, 0.34 * alpha],
+            [1.0, 1.0, 1.0, 0.08 * alpha],
+            0.8,
+            0.03 * alpha,
         );
 
         // Header bar

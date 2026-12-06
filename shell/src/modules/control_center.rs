@@ -5,10 +5,7 @@ use smithay_client_toolkit::shell::wlr_layer::{Anchor, KeyboardInteractivity, La
 
 use crate::anim::Spring;
 use crate::ipc::{GlassRegion, WayfireIpc};
-use crate::render::{
-    DrawList, FontWeight, RenderContext, GLASS_BORDER, GLASS_FILL, GLASS_HOVER_CAPSULE,
-    GLASS_PANEL_FILL,
-};
+use crate::render::{DrawList, FontWeight, RenderContext, GLASS_FILL, GLASS_HOVER_CAPSULE};
 use crate::sysinfo::{SysCmd, SystemSnapshot};
 use crate::wayland::{SurfaceRole, WaylandAppState};
 
@@ -329,13 +326,10 @@ impl ControlCenter {
         let alpha = p.clamp(0.0, 1.0);
         let scale = self.scale.max(1) as f32;
 
-        let base_w = self.width as f32 - MARGIN * 2.0;
-        let base_h = self.height as f32 - MARGIN * 2.0;
-        let ui_scale = 0.94 + 0.06 * p;
-        let w = base_w * ui_scale;
-        let h = base_h * ui_scale;
-        let x = MARGIN + (base_w - w);
-        let y = MARGIN + (1.0 - alpha) * -10.0;
+        let x = MARGIN;
+        let y = MARGIN;
+        let w = self.width as f32 - MARGIN * 2.0;
+        let h = self.height as f32 - MARGIN * 2.0;
 
         draw.push_soft_shadow(x + 2.0, y + 6.0, w - 4.0, h - 2.0, CARD_RADIUS, 16.0, [0.0, 0.0, 0.0, 0.36 * alpha]);
         draw.push_rounded_rect_glass(
@@ -344,10 +338,10 @@ impl ControlCenter {
             w,
             h,
             CARD_RADIUS,
-            [GLASS_PANEL_FILL[0], GLASS_PANEL_FILL[1], GLASS_PANEL_FILL[2], GLASS_PANEL_FILL[3] * alpha],
-            [GLASS_BORDER[0], GLASS_BORDER[1], GLASS_BORDER[2], GLASS_BORDER[3] * alpha],
-            1.1,
-            0.06 * alpha,
+            [0.04, 0.06, 0.10, 0.36 * alpha],
+            [1.0, 1.0, 1.0, 0.08 * alpha],
+            0.8,
+            0.03 * alpha,
         );
 
         let pad = 14.0;
