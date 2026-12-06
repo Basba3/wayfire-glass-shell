@@ -63,10 +63,10 @@ glass_surface_params_t surface_matcher_t::default_params_for_app(const std::stri
 
     if (app_id == "wayfire-glass-menubar")
     {
-        params.corner_radius = 15.0f;
-        params.bevel_width = 14.0f;
-        params.refraction_strength = 26.0f;
-        params.fresnel_intensity = 0.40f;
+        params.corner_radius = 16.0f;
+        params.bevel_width = 16.0f;
+        params.refraction_strength = 28.0f;
+        params.fresnel_intensity = 0.48f;
     }
     else if (app_id == "wayfire-glass-dock")
     {
